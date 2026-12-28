@@ -17,6 +17,8 @@
   the row limit before loading scores and ligand details into pandas.
 - Results pages now load PoseBusters checks into Python only for the poses they
   display, including a selected ligand outside the top hits.
+- Legacy imports now group engine outputs and box sizes by receptor during discovery,
+  avoiding repeated scans of the entire run for each protein.
 - PocketVina requires pandas 3.1.2 or later and PyArrow 23 or later. Result tables keep
   missing text as `None` and preserve the existing Parquet format.
 - PocketVina requires Python 3.12 or later.
