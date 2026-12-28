@@ -27,12 +27,23 @@
   once. Conflicting records and rows stored under the wrong protein raise an
   error before reading, reusing or replacing results.
 
+- PDB and PDBQT receptor inputs with multiple or ambiguous models are rejected before prediction,
+  conversion or result reuse. A single numbered model is accepted. Its markers are removed from
+  the engine input while the original structure is preserved.
+
 - PoseBusters limits repeated failures to load the same protein. Workers that
   loaded it can finish the remaining poses. Per-pose retries stay independent
   of loading failures.
 - Atlas checks downloaded JSON and Parquet data before caching it and
   retries unreadable cached files once. A failed SAS or ChEMBL listing
   refresh can be retried on a later call in the same session.
+
+- Atlas resumes verify the input structure and any supplied pocket CSV before
+  reusing a completed protein. Older results without fingerprints produce a warning.
+- An interrupted initialization can restore the exact prepared ligand table
+  from a verified snapshot, including when several tasks start together.
+- The dock help explains which results survive `--force`. Use a new output
+  directory to recompute all requested proteins.
 
 - Rankings and results pages exclude missing scores even when Parquet statistics
   report a finite minimum and maximum.
