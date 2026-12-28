@@ -4,15 +4,36 @@
 
 ### Changed
 
+- SDF and PDBQT exports share ligand metadata across proteins and process
+  protein tables in batches. Single-pose views filter scores and docked
+  SMILES by ligand index when reading Parquet.
+- CSV exports now write results in batches and replace the destination only after
+  the complete file has been written.
+- `Results.best_scores(top=...)`, `viz.table` and `pocketvina query best` now apply
+  the row limit before loading scores and ligand details into pandas.
+- Results pages now load PoseBusters checks into Python only for the poses they
+  display, including a selected ligand outside the top hits.
 - PocketVina requires pandas 3.1.2 or later and PyArrow 23 or later. Result tables keep
   missing text as `None` and preserve the existing Parquet format.
 - PocketVina requires Python 3.12 or later.
 
 ### Fixed
 
+- PoseBusters readers now agree on repeated pose checks. Identical records count
+  once. Conflicting records and rows stored under the wrong protein raise an
+  error before reading, reusing or replacing results.
+
+- PoseBusters limits repeated failures to load the same protein. Workers that
+  loaded it can finish the remaining poses. Per-pose retries stay independent
+  of loading failures.
 - Atlas checks downloaded JSON and Parquet data before caching it and
   retries unreadable cached files once. A failed SAS or ChEMBL listing
   refresh can be retried on a later call in the same session.
+
+- Rankings and results pages exclude missing scores even when Parquet statistics
+  report a finite minimum and maximum.
+- When a run replaces a protein's pose file, an open `Results` instance now reads and
+  exports the new poses on its next access.
 
 ## 0.4.9
 
