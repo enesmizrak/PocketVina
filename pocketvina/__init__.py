@@ -1,5 +1,6 @@
 import os
 
+from .engine import _boost_library_dirs
 from .main import P2RankConfig, P2RankProcessor, Paths, PocketConfig, PocketVinaConfig, PocketVinaGPU
 
 __version__ = "0.4.9"
@@ -13,7 +14,7 @@ __all__ = ["PocketVinaGPU", "P2RankProcessor", "PocketVinaConfig", "P2RankConfig
 # cache) and the engine gets its environment from pocketvina.engine.
 package_dir = os.path.dirname(os.path.abspath(__file__))
 p2rank_home = os.path.join(package_dir, 'p2rank_2.5')
-boost_lib_path = os.path.join(package_dir, "boost_1_77_0/stage/lib")
+boost_lib_path = next((p for p in _boost_library_dirs() if os.path.isdir(p)), _boost_library_dirs()[0])
 opencl_path = os.path.join(package_dir, "OpenCL")
 
 

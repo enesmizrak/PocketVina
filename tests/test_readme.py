@@ -75,7 +75,7 @@ def test_install_is_short():
     if not INSTALLATION.is_file():
         pytest.skip("no docs/installation.md (an sdist)")
     pypi, source = _blocks("bash", INSTALLATION.read_text(encoding="utf-8"))[:2]
-    env = ['conda create -n pocketvina -c conda-forge python=3.11 "openjdk>=17,<26" -y', "conda activate pocketvina"]
+    env = ['conda create -n pocketvina -c conda-forge python=3.12 "openjdk>=17,<26" -y', "conda activate pocketvina"]
     assert _shell_commands(pypi) == env + ["pip install pocketvina"]
     assert _shell_commands(source) == ["git clone https://github.com/BIMSBbioinfo/PocketVina", "cd PocketVina", *env,
                                        "pip install ."]

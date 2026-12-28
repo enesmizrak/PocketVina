@@ -31,18 +31,11 @@ jobs:
         # the wheel is built from the sdist; it holds the prebuilt engine pocketvina/PocketVina-GPU of this commit
         # and is tagged py3-none-linux_x86_64 (setup.py)
         run: |
-          python -m pip install --upgrade build twine wheel auditwheel
+          python -m pip install --upgrade -c .github/constraints.txt build twine auditwheel patchelf
           python -m build --outdir dist .
           ls -l dist
-      - name: Tag the wheel manylinux_2_34
-        # PyPI takes no linux_x86_64 wheel. The engine needs glibc 2.34 and libstdc++ of GCC 11 (Ubuntu 22.04,
-        # Debian 12, RHEL 9), and libOpenCL.so.1 of the system; only the tag changes, not the files
-        run: |
-          auditwheel show dist/pocketvina-*-py3-none-linux_x86_64.whl | tee "$RUNNER_TEMP/auditwheel.txt"
-          grep -q '"manylinux_2_34_x86_64"' "$RUNNER_TEMP/auditwheel.txt" \
-            || { echo "::error::the engine no longer fits manylinux_2_34 (see auditwheel show above)"; exit 1; }
-          python -m wheel tags --remove --platform-tag manylinux_2_34_x86_64 dist/pocketvina-*-py3-none-linux_x86_64.whl
-          ls -l dist
+      - name: Check the release platform and preserve the wheel contents
+        run: python .github/prepare-wheel.py dist
       - name: Check the metadata
         run: python -m twine check --strict dist/*
       - name: Version = tag
@@ -57,10 +50,11 @@ jobs:
             fi
           done
       - name: Install the wheel into a fresh venv
-        # installing pocketvina itself compiles and downloads nothing (only its dependencies come from PyPI)
         run: |
           python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install dist/pocketvina-*.whl
+          source "$RUNNER_TEMP/venv/bin/activate"
+          python -m pip install -c .github/constraints.txt dist/pocketvina-*.whl
+          python -m pip check
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/venv/bin/pocketvina" --version
           "$RUNNER_TEMP/venv/bin/pocketvina" --help
@@ -106,7 +100,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: prefix-dev/rattler-build-action@v0.2.39
         with:
-          rattler-build-version: v0.79.0
+          rattler-build-version: v0.82.0
           setup-only: "true"
       - name: Build
         # builds both outputs and runs their tests (recipe/README.md); channel conda-forge

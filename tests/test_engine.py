@@ -61,7 +61,7 @@ def job(tmp_path, real_run):
     """A ligand dir with two docking fixture ligands (as ``L000000{0,1}.pdbqt``) and a copy of the receptor."""
     lig_dir = tmp_path / "ligands"
     lig_dir.mkdir()
-    for stem, name in zip(STEMS, real_run.docked):
+    for stem, name in zip(STEMS, real_run.docked, strict=False):
         shutil.copy(real_run.ligand_pdbqt(name), lig_dir / f"{stem}.pdbqt")
     receptor = tmp_path / f"{real_run.protein_id}.pdbqt"
     shutil.copy(real_run.receptor, receptor)
@@ -376,6 +376,17 @@ def test_run_engine_environment(fake_engine_env, tmp_path, job, monkeypatch):
     assert "" not in entries and entries[-2:] == ["/opt/a", "/opt/b"]
     assert all(os.path.isdir(p) and p.startswith(engine.PACKAGE_DIR) for p in entries[:-2])
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"  # the caller's environment is not touched
+
+
+def test_engine_env_prefers_current_boost_and_keeps_legacy_paths(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine, "PACKAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/other")
+    current = tmp_path / "boost_1_93_0/lib"
+    legacy = tmp_path / "boost_1_77_0/stage/lib"
+    legacy.mkdir(parents=True)
+    assert engine.engine_env()["LD_LIBRARY_PATH"] == f"{legacy}:/other"
+    current.mkdir(parents=True)
+    assert engine.engine_env()["LD_LIBRARY_PATH"] == f"{current}:{legacy}:/other"
 
 
 def test_engine_env_drops_an_all_empty_ld_library_path(monkeypatch, tmp_path):

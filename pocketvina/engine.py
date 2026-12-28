@@ -323,7 +323,7 @@ def _check_xyz(name: str, values: Sequence, positive: bool = False) -> list:
     values = list(values)
     if len(values) != 3:
         raise ValueError(f"{name} must have 3 values (x, y, z), got {len(values)}")
-    return [_check_number(f"{name}_{axis}", v, positive=positive) for axis, v in zip("xyz", values)]
+    return [_check_number(f"{name}_{axis}", v, positive=positive) for axis, v in zip("xyz", values, strict=False)]
 
 
 def write_config(path, receptor, ligand_dir, out_dir, center, size, thread, pocket, seed=None, num_modes=None,
@@ -344,8 +344,8 @@ def write_config(path, receptor, ligand_dir, out_dir, center, size, thread, pock
     lines.append(("opencl_binary_path",
                   _check_path("opencl_binary_path", kernel_cache_dir() if opencl_binary_path is None
                               else opencl_binary_path)))
-    lines += [(f"center_{axis}", v) for axis, v in zip("xyz", centers)]
-    lines += [(f"size_{axis}", v) for axis, v in zip("xyz", sizes)]
+    lines += [(f"center_{axis}", v) for axis, v in zip("xyz", centers, strict=False)]
+    lines += [(f"size_{axis}", v) for axis, v in zip("xyz", sizes, strict=False)]
     lines.append(("thread", str(_check_int("thread", thread, MIN_THREAD, _INT32[1]))))
     lines.append(("pocket_rank", str(_check_int("pocket", pocket, 1, _INT32[1]))))
     if seed is not None:
@@ -362,6 +362,12 @@ def write_config(path, receptor, ligand_dir, out_dir, center, size, thread, pock
     return path
 
 
+def _boost_library_dirs() -> List[str]:
+    """Prefer the current source build and retain paths used by earlier checkouts."""
+    return [os.path.join(PACKAGE_DIR, path) for path in
+            ("boost_1_93_0/lib", "boost_1_93_0/stage/lib", "boost_1_77_0/stage/lib", "boost_1_77_0/lib")]
+
+
 def engine_env(env_extra: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, str]:
     """``os.environ`` plus what the engine needs; ``env_extra`` is applied last (a None value unsets a variable).
 
@@ -371,8 +377,7 @@ def engine_env(env_extra: Optional[Mapping[str, Optional[str]]] = None) -> Dict[
     env = dict(os.environ)
     if _drop_ocl_vendors:
         env.pop(OCL_VENDORS_ENV, None)
-    lib_dirs = [d for d in (os.path.join(PACKAGE_DIR, "boost_1_77_0", "stage", "lib"),
-                            os.path.join(PACKAGE_DIR, "boost_1_77_0", "lib")) if os.path.isdir(d)]
+    lib_dirs = [d for d in _boost_library_dirs() if os.path.isdir(d)]
     # empty entries would mean "the working directory"
     lib_path = os.pathsep.join(lib_dirs + [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p])
     if lib_path:

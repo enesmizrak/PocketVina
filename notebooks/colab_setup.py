@@ -7,9 +7,9 @@ docs/installation.md does with conda, in Colab's own Python:
 2. ``/etc/OpenCL/vendors/nvidia.icd``: Colab has the NVIDIA driver and its OpenCL library, but no ICD file that points
    to it, so without it OpenCL sees no GPU;
 3. the clone at ``REPO_REF``, for the example files (a ``REPO_REF`` changed later is checked out in the same clone);
-4. ``pip install pocketvina`` from PyPI (with PoseBusters and the viewers). If its prebuilt engine does not run here, or
-   with ``build=True``, the engine is compiled from the clone (Boost 1.77 and ``make``; takes a while) and the clone
-   is installed instead;
+4. ``python -m pip install pocketvina`` from PyPI (with PoseBusters and the viewers).
+   If the prebuilt engine does not run here or ``build=True`` is set, the script builds the engine from
+   the clone using Boost 1.77 and ``make``, then installs the clone.
 5. P2Rank (``pocketvina setup p2rank``) and a check that OpenCL lists the GPU.
 
 Every step is skipped when it is done already, so the cell can run again (e.g. after a runtime restart); command output
@@ -28,7 +28,7 @@ from pathlib import Path
 
 COLAB_REPO_DIR = Path("/content/PocketVina")
 INSTALL_LOG = Path("/content/pocketvina_install.log")
-APT_PACKAGES = ["openjdk-17-jre-headless", "ocl-icd-libopencl1", "clinfo"]
+APT_PACKAGES = ["openjdk-17-jre-headless", "ocl-icd-opencl-dev", "clinfo", "build-essential", "wget"]
 NVIDIA_LIB_DIRS = ["/usr/lib64-nvidia", "/usr/lib/x86_64-linux-gnu", "/usr/local/nvidia/lib64"]
 BOOST_URL = "https://archives.boost.io/release/1.77.0/source/boost_1_77_0.tar.gz"
 # modules a Colab session may have imported before the install: a version pip changes needs a restart of the session
@@ -134,15 +134,16 @@ def install_colab(repo_url, repo_ref, repo_dir=COLAB_REPO_DIR, build=False):
     print(f"3/5 PocketVina repository ({repo_ref}), for the example files")
     clone_repo(repo_url, repo_ref, repo_dir)
 
-    print("4/5 pip install pocketvina (with PoseBusters and the viewers)")
+    print("4/5 Installing PocketVina")
     if build or importlib.util.find_spec("pocketvina") is None:
         loaded = {m: getattr(sys.modules[m], "__version__", None) for m in RESTART_IF_CHANGED if m in sys.modules}
+        install = f"{sys.executable} -m pip install -q"
         if not build:
-            sh(f"{sys.executable} -m pip install -q pocketvina")
+            sh(f"{install} pocketvina")
         if build or not engine_runs(_installed_engine()):
             print("   compiling the engine from the repository")
             build_engine(repo_dir / "pocketvina")
-            sh(f"{sys.executable} -m pip install -q {repo_dir}")
+            sh(f"{install} {repo_dir}")
         importlib.invalidate_caches()
         from importlib.metadata import version
 
@@ -170,7 +171,7 @@ def setup(repo_url, repo_ref, build=False):
         if (checkout / "pocketvina" / "__init__.py").is_file():
             sys.path.insert(0, str(checkout))
     if importlib.util.find_spec("pocketvina") is None:
-        raise RuntimeError("PocketVina is not installed: pip install pocketvina")
+        raise RuntimeError("PocketVina is not installed: python -m pip install pocketvina")
     import pocketvina
 
     print(f"PocketVina {pocketvina.__version__} ({Path(pocketvina.__file__).parent}); working folder {Path.cwd()}")

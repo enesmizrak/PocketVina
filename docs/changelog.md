@@ -1,5 +1,13 @@
 # Changelog
 
+## Not released yet
+
+### Changed
+
+- PocketVina requires pandas 3.1.2 or later and PyArrow 23 or later. Result tables keep
+  missing text as `None` and preserve the existing Parquet format.
+- PocketVina requires Python 3.12 or later.
+
 ## 0.4.9
 
 ### Added

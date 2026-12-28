@@ -2,17 +2,20 @@
 
 ## Install
 
-Install PocketVina from PyPI into a new conda environment:
+PocketVina requires Python 3.12 or later, pandas 3.1.2 or later and PyArrow 23 or later.
+Pip installs the Open Babel bindings from `openbabel-wheel`. Avoid mixing it with the
+`openbabel` distribution in the same environment because they share files.
+
+Install PocketVina from PyPI in a new conda environment:
 
 ```bash
-conda create -n pocketvina -c conda-forge python=3.11 "openjdk>=17,<26" -y
+conda create -n pocketvina -c conda-forge python=3.12 "openjdk>=17,<26" -y
 conda activate pocketvina
 pip install pocketvina
 ```
 
 This installs PocketVina with everything it uses, including the docking engine. P2Rank, the pocket finder, is
-downloaded into `~/.cache/pocketvina` at the first run. If you already have Python and Java 17 to 25,
-`pip install pocketvina` alone is enough. Java is needed for P2Rank.
+downloaded into `~/.cache/pocketvina` at the first run. Java 17 to 25 is needed for P2Rank.
 
 ### From source
 
@@ -21,7 +24,7 @@ To use the latest code, or to have the example files of the [quick start](quicks
 ```bash
 git clone https://github.com/BIMSBbioinfo/PocketVina
 cd PocketVina
-conda create -n pocketvina -c conda-forge python=3.11 "openjdk>=17,<26" -y
+conda create -n pocketvina -c conda-forge python=3.12 "openjdk>=17,<26" -y
 conda activate pocketvina
 pip install .
 ```
@@ -30,12 +33,10 @@ If you are upgrading from PocketVina 0.1, run `pip uninstall pocketvina-gpu` fir
 
 ## Requirements
 
-You need:
-
 - Linux on x86_64 with an NVIDIA GPU and its driver. The CUDA toolkit is not needed.
 - The OpenCL loader `libOpenCL.so.1`, from the package `ocl-icd-libopencl1` on Debian and Ubuntu.
 - The file `/etc/OpenCL/vendors/nvidia.icd`, which points OpenCL to the NVIDIA driver.
-- Python 3.9 or later. The Mol\* views of `pocketvina.viz` need Python 3.10 or later.
+- Python 3.12, 3.13 or 3.14.
 - Java 17 to 25, for P2Rank. Java 26 and later are too new for it.
 - For the prebuilt engine, Ubuntu 22.04, Debian 12, RHEL 9 or a newer system. Google Colab works. On older systems,
   use the [conda packages](#conda-packages) or [build the engine](#building-the-engine).
@@ -149,7 +150,7 @@ conda activate pocketvina
 ```
 
 - The engine is built with conda-forge's libraries, so it also runs on older systems.
-- The conda packages need Python 3.10 or later.
+- The conda packages need Python 3.12 or later and use conda-forge’s Open Babel.
 - Do not run `pip install .` in this environment. It would replace the conda packages.
 - Start Python outside the `PocketVina` folder. Inside it, `import pocketvina` loads the checkout, not the package.
 - pixi skips a setup step of `ocl-icd-system`. There, set `OCL_ICD_VENDORS=/etc/OpenCL/vendors`.
@@ -162,7 +163,7 @@ conda activate pocketvina
 or changed code. Run `make` before `pip install .`, here with the compiler, Boost and OpenCL of conda-forge:
 
 ```bash
-conda create -n pocketvina-src -c conda-forge python=3.11 cxx-compiler make libboost-devel \
+conda create -n pocketvina-src -c conda-forge python=3.12 cxx-compiler make libboost-devel \
     ocl-icd ocl-icd-system opencl-headers "openjdk>=17,<26"
 conda activate pocketvina-src
 cd PocketVina
