@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Atlas runs limit the number of completed engine calls waiting in memory
+  while results are recorded. Cancelling a run also releases workers waiting
+  for space in the results queue.
+
 - SDF and PDBQT exports share ligand metadata across proteins and process
   protein tables in batches. Single-pose views filter scores and docked
   SMILES by ligand index when reading Parquet.
