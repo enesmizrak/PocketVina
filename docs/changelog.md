@@ -4,6 +4,9 @@
 
 ### Changed
 
+- The four benchmark runners share one RDKit RMSD implementation. The topology
+  utility no longer requires NetworkX.
+
 - Atlas runs limit the number of completed engine calls waiting in memory
   while results are recorded. Cancelling a run also releases workers waiting
   for space in the results queue.
