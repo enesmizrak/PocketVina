@@ -11,13 +11,15 @@ graft pocketvina/main
 graft pocketvina/viewer
 # python -m pytest tests (the tests also read the example inputs and run the Colab notebook)
 graft tests
+include tools/summarize_profile.py
 graft example
 include notebooks/*.ipynb notebooks/*.py
 # never shipped, also if a file finder (e.g. setuptools_scm in the build environment) or the SOURCES.txt of an older
 # build (pocketvina.egg-info/, read again by every build) adds what git tracks: Boost and P2Rank trees of older source
 # installs, the OpenCL kernel binaries of older versions (now compiled at first use into a per-user cache), and the
 # folders and files that are not part of the package (benchmarks, scratch folders, web UI, container files)
-prune pocketvina/boost_1_77_0
+prune pocketvina/boost_1_*
+prune pocketvina/.boost-build-*
 prune pocketvina/p2rank_2.5
 prune pocketvina/QuickVina2-GPU-2-1
 exclude pocketvina/*.bin

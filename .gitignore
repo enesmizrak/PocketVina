@@ -38,8 +38,9 @@ __pycache__/
 *.pyc
 
 test/
-boost_1_77_0/
-boost_1_77_0.tar.gz
+boost_1_*/
+boost_1_*.tar.gz
+.boost-build-*/
 p2rank_2.5/
 p2rank_2.5.tar.gz
 clinfo/

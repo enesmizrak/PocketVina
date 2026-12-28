@@ -57,16 +57,20 @@ def _needs_setuptools_77():
 def _copy_checkout(dst: Path, engine: bytes = None) -> Path:
     """The files a build reads (as in a git checkout) plus an older install's and an older build's leftovers;
     ``engine`` replaces the engine binary (b"" removes it)."""
-    skip = shutil.ignore_patterns("__pycache__", "*.pyc", "boost_1_77_0", "p2rank_2.5", ".pytest_cache",
+    skip = shutil.ignore_patterns("__pycache__", "*.pyc", "boost_1_*", ".boost-build-*", "p2rank_2.5", ".pytest_cache",
                                   ".ipynb_checkpoints")
     dst.mkdir(parents=True)
     for name in ("pyproject.toml", "setup.py", "MANIFEST.in", "README.md", "LICENSE"):
         shutil.copy2(REPO_ROOT / name, dst / name)
-    for name in ("pocketvina", "tests", "example", "notebooks", "LICENSES"):
+    for name in ("pocketvina", "tests", "tools", "example", "notebooks", "LICENSES"):
         shutil.copytree(REPO_ROOT / name, dst / name, ignore=skip, symlinks=True)
     pkg = dst / "pocketvina"
     (pkg / "p2rank_2.5" / "bin").mkdir(parents=True)
     (pkg / "p2rank_2.5" / "prank").write_text("#!/bin/sh\n")
+    (pkg / "boost_1_93_0" / "lib").mkdir(parents=True)
+    (pkg / "boost_1_93_0" / "lib" / "libboost_filesystem.a").write_bytes(b"!<arch>\n")
+    (pkg / ".boost-build-temp").mkdir()
+    (pkg / ".boost-build-temp" / "boost.tar.gz").write_bytes(b"partial")
     (pkg / "boost_1_77_0" / "lib").mkdir(parents=True)
     (pkg / "boost_1_77_0" / "lib" / "libboost_system.a").write_bytes(b"!<arch>\n")
     for stale in ("Kernel1_Opt.bin", "Kernel2_Opt.bin"):  # git-tracked leftovers of v0.1
@@ -77,7 +81,9 @@ def _copy_checkout(dst: Path, engine: bytes = None) -> Path:
         (dst / name).write_text("not packaged\n")
     (dst / "pocketvina.egg-info").mkdir()
     (dst / "pocketvina.egg-info" / "SOURCES.txt").write_text("\n".join(
-        NOT_PACKAGED + ("pocketvina/p2rank_2.5/prank", "pocketvina/boost_1_77_0/lib/libboost_system.a",
+        NOT_PACKAGED + ("pocketvina/boost_1_93_0/lib/libboost_filesystem.a",
+                        "pocketvina/.boost-build-temp/boost.tar.gz",
+                        "pocketvina/p2rank_2.5/prank", "pocketvina/boost_1_77_0/lib/libboost_system.a",
                         "pocketvina/Kernel1_Opt.bin", "pocketvina/__init__.py")) + "\n")
     if engine is not None:
         (pkg / "PocketVina-GPU").unlink()
@@ -222,6 +228,15 @@ def test_sdist_contents(tmp_path):
     names = set(members)
     for needed in ("pyproject.toml", "setup.py", "MANIFEST.in", "README.md", "LICENSE", "pocketvina/Makefile",
                    "pocketvina/PocketVina-GPU", "pocketvina/main/main.cpp", "pocketvina/lib/main_procedure_cl.cpp",
+                   "pocketvina/lib/parse_batch.h", "tests/receptor_batch.cpp",
+                   "pocketvina/lib/opencl_results.h", "tests/opencl_lanes.cpp",
+                   "pocketvina/lib/opencl_mutation.h", "tests/opencl_mutation.cpp",
+                   "pocketvina/lib/opencl_profile.h", "tests/opencl_profile.cpp", "tools/summarize_profile.py",
+                   "pocketvina/lib/opencl_resources.h", "tests/opencl_resources.cpp",
+                   "pocketvina/lib/opencl_progress.h", "tests/opencl_progress.cpp",
+                   "pocketvina/lib/amd_opencl.h", "tests/amd_opencl.cpp",
+                   "pocketvina/lib/amd_memory.h", "pocketvina/lib/amd_memory.cpp", "tests/amd_memory.cpp",
+                   "pocketvina/main/opencl_devices.cpp", "pocketvina/main/opencl_devices.h", "tests/opencl_devices.cpp",
                    "pocketvina/OpenCL/src/wrapcl.cpp", "pocketvina/OpenCL/inc/wrapcl.h", "pocketvina/p2rank.py",
                    "tests/conftest.py", "tests/fake_engine.py", "tests/data/smiles.csv", "example/ligands.txt",
                    "notebooks/quickstart_colab.ipynb", "pocketvina/viewer/upstream/viewer.js"):
@@ -234,7 +249,7 @@ def test_sdist_contents(tmp_path):
     assert {line.split(": ", 1)[1] for line in pkg_info.splitlines() if line.startswith("License-File: ")} == set(
         LICENSE_FILES)
     assert members["pocketvina/PocketVina-GPU"].mode & stat.S_IXUSR
-    for unwanted in ("boost_1_77_0", "p2rank_2.5", "QuickVina2", "Kernel1_Opt.bin", "__pycache__", ".pyc"):
+    for unwanted in ("boost_1_", ".boost-build-", "p2rank_2.5", "QuickVina2", "Kernel1_Opt.bin", "__pycache__", ".pyc"):
         assert not any(unwanted in n for n in names), unwanted
     assert not names & set(NOT_PACKAGED)  # listed in the older build's SOURCES.txt
 
@@ -271,6 +286,7 @@ def test_engine_sources_build_with_a_current_boost():
     for path in sources:
         text = path.read_text(encoding="utf-8", errors="replace")
         assert "boost/filesystem/convenience.hpp" not in text, path
+        assert not re.search(r'#\s*include\s*[<"]boost/thread[./]', text), path
         assert not re.search(r"filesystem::(basename|extension|change_extension)\s*\(", text), path
         assert not re.search(r"boost/(progress|timer)\.hpp", text), path
 
@@ -288,36 +304,65 @@ def _boost_source_tree(root: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("// stand-in\n")
     (root / "lib").mkdir()
-    (root / "lib" / "libboost_system.a").write_bytes(b"!<arch>\n")
+    for lib in ("program_options", "filesystem", "system"):
+        (root / "lib" / f"libboost_{lib}.a").write_bytes(b"!<arch>\n")
     return root
 
 
 def _installed_boost(root: Path, system_stub: bool) -> Path:
     (root / "include" / "boost").mkdir(parents=True)
     (root / "lib").mkdir()
-    for lib in ("program_options", "filesystem", "thread") + (("system",) if system_stub else ()):
+    for lib in ("program_options", "filesystem") + (("system",) if system_stub else ()):
         (root / "lib" / f"libboost_{lib}.so").write_bytes(b"")
     return root
 
 
 @needs_make
+def test_boost_rejects_bad_download_and_reuses_complete_install(tmp_path):
+    shutil.copy2(PACKAGE_DIR / "Makefile", tmp_path)
+    wget = tmp_path / "wget"
+    wget.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$REQUEST"\necho bad > boost.tar.gz\n')
+    wget.chmod(0o755)
+    request = tmp_path / "request"
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}", "REQUEST": str(request), "LC_ALL": "C"}
+    result = _make("boost", cwd=tmp_path, env_extra=env, check=False)
+    assert result.returncode and "boost.tar.gz: FAILED" in result.stdout
+    assert "https://archives.boost.io/release/1.93.0/source/boost_1_93_0.tar.gz" in request.read_text()
+    assert not list(tmp_path.glob(".boost-build-*"))
+    dest = tmp_path / "boost_1_93_0"
+    assert not dest.exists()
+    request.unlink()
+    (dest / "include/boost").mkdir(parents=True)
+    (dest / "include/boost/version.hpp").touch()
+    (dest / "lib").mkdir()
+    (dest / "lib/libboost_program_options.a").touch()
+    result = _make("boost", cwd=tmp_path, env_extra=env, check=False)
+    assert result.returncode and "Incomplete Boost installation" in result.stderr
+    (dest / "lib/libboost_filesystem.a").touch()
+    _make("boost", cwd=tmp_path, env_extra=env)
+    assert not request.exists()
+
+
+@needs_make
 def test_makefile_defaults_build_as_before(tmp_path):
-    """Default settings: gcc, the Boost source tree (Boost.Thread compiled in, static libraries), CUDA's OpenCL."""
-    boost = _boost_source_tree(tmp_path / "boost_1_77_0")
+    """A source tree can contain Boost.Thread sources even though the engine only needs static libraries."""
+    boost = _boost_source_tree(tmp_path / "boost_1_93_0")
     cmd = _make("-n", "out", env_extra={"BOOST_ROOT": str(boost)}).stdout
     assert cmd.startswith("gcc -o PocketVina-GPU ")
+    assert "./main/opencl_devices.cpp" in cmd and "-DNVIDIA_PLATFORM" in cmd
     assert f"-I{boost} -I{boost}/boost " in cmd and "-I/usr/local/cuda/include" in cmd
-    assert f"{boost}/libs/thread/src/pthread/thread.cpp {boost}/libs/thread/src/pthread/once.cpp" in cmd
+    assert "libs/thread" not in cmd and "-lpthread" in cmd
     assert "-lboost_program_options -lboost_system -lboost_filesystem" in cmd and "-lboost_thread" not in cmd
     assert "-L/usr/local/cuda/lib64" in cmd and "rpath" not in cmd
     assert "-O3" in cmd and cmd.rstrip().endswith("-DNDEBUG") and "BUILD_KERNEL_FROM_SOURCE" not in cmd
     assert "BUILD_KERNEL_FROM_SOURCE" in _make("-n", "source", env_extra={"BOOST_ROOT": str(boost)}).stdout
     printed = _make("-s", "print").stdout
-    assert f"BOOST_ROOT = {PACKAGE_DIR}/boost_1_77_0" in printed and "CXX = gcc" in printed
+    assert f"BOOST_ROOT = {PACKAGE_DIR}/boost_1_93_0" in printed and "CXX = gcc" in printed
     assert "OPENCL_ROOT = /usr/local/cuda" in printed and "PREFIX = /usr/local" in printed
     # the names before v0.2, on the command line as the README had them
     old = _make("-n", "out", f"BOOST_LIB_PATH={boost}", "OPENCL_LIB_PATH=/opt/cuda").stdout
-    assert f"{boost}/libs/thread/src/pthread/once.cpp" in old and "-I/opt/cuda/include" in old
+    assert f"-I{boost} " in old and "-I/opt/cuda/include" in old
+    assert "libs/thread" not in old and "-lboost_thread" not in old
 
 
 @needs_make
@@ -331,10 +376,23 @@ def test_makefile_settings_from_the_environment(tmp_path, system_stub):
     assert cmd.startswith("x86_64-conda-linux-gnu-c++ -o PocketVina-GPU -O2 -fPIC ")
     assert cmd.index("-O2") < cmd.index("-O3")  # the engine's -O3 wins
     assert f"-I{boost}/include" in cmd and "-I/opt/ocl/include" in cmd and "-L/opt/ocl/lib64 -L/opt/ocl/lib" in cmd
-    assert "libs/thread" not in cmd and "-lboost_thread" in cmd and f"-Wl,-rpath,{boost}/lib" in cmd
+    assert cmd.index(f"-I{boost}/include") < cmd.index("-I/opt/ocl/include")
+    assert "libs/thread" not in cmd and "-lboost_thread" not in cmd and f"-Wl,-rpath,{boost}/lib" in cmd
+    assert "-lboost_filesystem" in cmd and "-lpthread" in cmd
     assert ("-lboost_system" in cmd) == system_stub
     assert cmd.index("-Wl,--as-needed") < cmd.index("-lboost_program_options")  # before the libraries
     assert "CXX = x86_64-conda-linux-gnu-c++" in _make("-s", "print", env_extra=env).stdout
+
+
+@needs_make
+@pytest.mark.parametrize("target", ["out", "source", "debug"])
+def test_makefile_static_prefix_without_thread_sources(tmp_path, target):
+    prefix = _boost_source_tree(tmp_path / "static")
+    shutil.rmtree(prefix / "libs")
+    cmd = _make("-n", target, f"BOOST_ROOT={prefix}").stdout
+    assert "-lboost_thread" not in cmd and "libs/thread" not in cmd
+    assert "-lboost_program_options" in cmd and "-lboost_filesystem" in cmd
+    assert "rpath" not in cmd and "-lpthread" in cmd
 
 
 @needs_make

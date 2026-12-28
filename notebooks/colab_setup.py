@@ -9,7 +9,7 @@ docs/installation.md does with conda, in Colab's own Python:
 3. the clone at ``REPO_REF``, for the example files (a ``REPO_REF`` changed later is checked out in the same clone);
 4. ``python -m pip install pocketvina`` from PyPI (with PoseBusters and the viewers).
    If the prebuilt engine does not run here or ``build=True`` is set, the script builds the engine from
-   the clone using Boost 1.77 and ``make``, then installs the clone.
+   the clone using Boost 1.93.0 and ``make``, then installs the clone.
 5. P2Rank (``pocketvina setup p2rank``) and a check that OpenCL lists the GPU.
 
 Every step is skipped when it is done already, so the cell can run again (e.g. after a runtime restart); command output
@@ -30,7 +30,6 @@ COLAB_REPO_DIR = Path("/content/PocketVina")
 INSTALL_LOG = Path("/content/pocketvina_install.log")
 APT_PACKAGES = ["openjdk-17-jre-headless", "ocl-icd-opencl-dev", "clinfo", "build-essential", "wget"]
 NVIDIA_LIB_DIRS = ["/usr/lib64-nvidia", "/usr/lib/x86_64-linux-gnu", "/usr/local/nvidia/lib64"]
-BOOST_URL = "https://archives.boost.io/release/1.77.0/source/boost_1_77_0.tar.gz"
 # modules a Colab session may have imported before the install: a version pip changes needs a restart of the session
 RESTART_IF_CHANGED = ("numpy", "pandas", "pyarrow")
 
@@ -86,18 +85,9 @@ def engine_runs(path) -> bool:
 
 
 def build_engine(pkg: Path, log=None):
-    """Boost 1.77 as static libraries in pocketvina/boost_1_77_0, then ``make`` (the Makefile's defaults: that Boost
-    and the CUDA toolkit's OpenCL in /usr/local/cuda, which Colab has)."""
-    boost = pkg / "boost_1_77_0"
-    if not (boost / "lib" / "libboost_program_options.a").is_file():
-        print("   Boost 1.77 ...")
-        if not (boost / "bootstrap.sh").is_file():
-            sh(f"wget -q {BOOST_URL} -O boost.tar.gz && tar -xzf boost.tar.gz && rm boost.tar.gz", cwd=pkg, log=log)
-        sh(f"./bootstrap.sh --with-libraries=program_options,system,filesystem,thread && ./b2 --prefix={boost} "
-           f"link=static runtime-link=static threading=multi variant=release -j{os.cpu_count() or 2} install",
-           cwd=boost, log=log)
-    print("   make ...")
-    sh("make clean && make", cwd=pkg, log=log)
+    """Build the same checked static Boost release as the native Makefile."""
+    print("   building Boost and the engine ...")
+    sh("make boost && make clean && make OPENCL_ROOT=/usr", cwd=pkg, log=log)
     if not engine_runs(pkg / "PocketVina-GPU"):
         raise RuntimeError(f"the engine compiled in {pkg} does not run, see {log or INSTALL_LOG}")
 

@@ -22,6 +22,7 @@
 // Modified by the PocketVina authors.
 
 #include <iostream>
+#include <boost/filesystem/operations.hpp>
 #include <string>
 #include <exception>
 #include <vector> // ligand paths
@@ -39,8 +40,8 @@
 #include <boost/program_options.hpp>
 #include <boost/filesystem/fstream.hpp>
 #include <boost/filesystem/exception.hpp>
-#include <boost/thread/thread.hpp> // hardware_concurrency // FIXME rm ?
-#include "parse_pdbqt.h"
+#include <utility>
+#include "parse_batch.h"
 #include "parallel_mc.h"
 #include "file.h"
 #include "cache.h"
@@ -54,6 +55,10 @@
 #include "tee.h"
 #include "coords.h" // add_to_output_container
 #include "main_procedure_cl.h"
+#include "opencl_devices.h"
+#include "compute/grid_layout.h"
+#include "opencl_profile.h"
+#include "opencl_session.h"
 #include <experimental/filesystem>
 #include "../lib/json.hpp" // Taken from https://github.com/nlohmann/json/blob/develop/single_include/nlohmann/json.hpp
 
@@ -95,36 +100,8 @@ void write_all_output(model& m, const output_container& out, sz how_many,
 		m.set(out[i].c);
 		m.write_model(f, i + 1, remarks[i]); // so that model numbers start with 1
 	}
-}
-
-void do_randomization(model& m,
-	const std::string& out_name,
-	const vec& corner1, const vec& corner2, int seed, int verbosity, tee& log) {
-	conf init_conf = m.get_initial_conf();
-	rng generator(static_cast<rng::result_type>(seed));
-	if (verbosity > 1) {
-		log << "Using random seed: " << seed;
-		log.endl();
-	}
-	const sz attempts = 10000;
-	conf best_conf = init_conf;
-	fl best_clash_penalty = 0;
-	VINA_FOR(i, attempts) {
-		conf c = init_conf;
-		c.randomize(corner1, corner2, generator);
-		m.set(c);
-		fl penalty = m.clash_penalty();
-		if (i == 0 || penalty < best_clash_penalty) {
-			best_conf = c;
-			best_clash_penalty = penalty;
-		}
-	}
-	m.set(best_conf);
-	if (verbosity > 1) {
-		log << "Clash penalty: " << best_clash_penalty; // FIXME rm?
-		log.endl();
-	}
-	m.write_structure(make_path(out_name));
+	f.close();
+	if (!f) throw std::runtime_error("Failed to write " + output_name);
 }
 
 void refine_structure(model& m, const precalculate& prec, non_cache& nc, output_type& out, const vec& cap, sz max_steps = 1000) {
@@ -164,141 +141,15 @@ output_container remove_redundant(const output_container& in, fl min_rmsd) {
 	return tmp;
 }
 
-void do_search(model& m, const boost::optional<model>& ref, const scoring_function& sf, const precalculate& prec, const igrid& ig, const precalculate& prec_widened, const igrid& ig_widened, non_cache& nc, // nc.slope is changed
-	const std::string& out_name,
-	const vec& corner1, const vec& corner2,
-	const parallel_mc& par, fl energy_range, sz num_modes,
-	int seed, int verbosity, bool score_only, bool local_only, tee& log, const terms& t, const flv& weights) {
-	conf_size s = m.get_size();
-	conf c = m.get_initial_conf();
-	fl e = max_fl;
-	const vec authentic_v(1000, 1000, 1000);
-	//score_only = true;
-	if (score_only) {
-		fl intramolecular_energy = m.eval_intramolecular(prec, authentic_v, c);
-		naive_non_cache nnc(&prec); // for out of grid issues
-		e = m.eval_adjusted(sf, prec, nnc, authentic_v, c, intramolecular_energy);
-		log << "Affinity: " << std::fixed << std::setprecision(5) << e << " (kcal/mol)";
-		log.endl();
-		flv term_values = t.evale_robust(m);
-		VINA_CHECK(term_values.size() == 5);
-		log << "Intermolecular contributions to the terms, before weighting:\n";
-		log << std::setprecision(5);
-		log << "    gauss 1     : " << term_values[0] << '\n';
-		log << "    gauss 2     : " << term_values[1] << '\n';
-		log << "    repulsion   : " << term_values[2] << '\n';
-		log << "    hydrophobic : " << term_values[3] << '\n';
-		log << "    Hydrogen    : " << term_values[4] << '\n';
-		VINA_CHECK(weights.size() == term_values.size() + 1);
-		fl e2 = 0;
-		VINA_FOR_IN(i, term_values)
-			e2 += term_values[i] * weights[i];
-		e2 = sf.conf_independent(m, e2);
-		if (e < 100 && std::abs(e2 - e) > 0.05) {
-			log << "WARNING: the individual terms are inconsisent with the\n";
-			log << "WARNING: affinity. Consider reporting this as a bug:\n";
-			log << "WARNING: http://vina.scripps.edu/manual.html#bugs\n";
-		}
-	}
-	else if (local_only) {
-		output_type out(c, e);
-		doing(verbosity, "Performing local search", log);
-		refine_structure(m, prec, nc, out, authentic_v, par.mc.ssd_par.evals);
-		done(verbosity, log);
-		fl intramolecular_energy = m.eval_intramolecular(prec, authentic_v, out.c);
-		e = m.eval_adjusted(sf, prec, nc, authentic_v, out.c, intramolecular_energy);
-
-		log << "Affinity: " << std::fixed << std::setprecision(5) << e << " (kcal/mol)";
-		log.endl();
-		if (!nc.within(m))
-			log << "WARNING: not all movable atoms are within the search space\n";
-
-		doing(verbosity, "Writing output", log);
-		output_container out_cont;
-		out_cont.push_back(new output_type(out));
-		std::vector<std::string> remarks(1, vina_remark(e, 0, 0));
-		write_all_output(m, out_cont, 1, out_name, remarks); // how_many == 1
-		done(verbosity, log);
-	}
-	else {
-		//seed = -226066464; printf("seed is fixed to -226066464!\n");
-		rng generator(static_cast<rng::result_type>(seed));
-		log << "Using random seed: " << seed;
-		log.endl();
-		output_container out_cont;
-		//doing(verbosity, "Performing search", log);
-		par(m, out_cont, prec, ig, prec_widened, ig_widened, corner1, corner2, generator);
-		//done(verbosity, log);
-		
-		std::cout << std::endl;
-		doing(verbosity, "Refining results", log);
-		VINA_FOR_IN(i, out_cont)
-			refine_structure(m, prec, nc, out_cont[i], authentic_v, par.mc.ssd_par.evals);
-
-		if (!out_cont.empty()) {
-			out_cont.sort();
-			const fl best_mode_intramolecular_energy = m.eval_intramolecular(prec, authentic_v, out_cont[0].c);
-			VINA_FOR_IN(i, out_cont)
-				if (not_max(out_cont[i].e))
-					out_cont[i].e = m.eval_adjusted(sf, prec, nc, authentic_v, out_cont[i].c, best_mode_intramolecular_energy);
-			// the order must not change because of non-decreasing g (see paper), but we'll re-sort in case g is non strictly increasing
-			out_cont.sort();
-		}
-
-		const fl out_min_rmsd = 1;
-		out_cont = remove_redundant(out_cont, out_min_rmsd);
-
-		done(verbosity, log);
-
-		log.setf(std::ios::fixed, std::ios::floatfield);
-		log.setf(std::ios::showpoint);
-		log << '\n';
-		log << "mode |   affinity | dist from best mode\n";
-		log << "     | (kcal/mol) | rmsd l.b.| rmsd u.b.\n";
-		log << "-----+------------+----------+----------\n";
-
-		model best_mode_model = m;
-		if (!out_cont.empty())
-			best_mode_model.set(out_cont.front().c);
-
-		sz how_many = 0;
-		std::vector<std::string> remarks;
-		VINA_FOR_IN(i, out_cont) {
-			if (how_many >= num_modes || !not_max(out_cont[i].e) || out_cont[i].e > out_cont[0].e + energy_range) break; // check energy_range sanity FIXME
-			++how_many;
-			log << std::setw(4) << i + 1
-				<< "    " << std::setw(9) << std::setprecision(1) << out_cont[i].e; // intermolecular_energies[i];
-			m.set(out_cont[i].c);
-			const model& r = ref ? ref.get() : best_mode_model;
-			const fl lb = m.rmsd_lower_bound(r);
-			const fl ub = m.rmsd_upper_bound(r);
-			log << "  " << std::setw(9) << std::setprecision(3) << lb
-				<< "  " << std::setw(9) << std::setprecision(3) << ub; // FIXME need user-readable error messages in case of failures
-
-			remarks.push_back(vina_remark(out_cont[i].e, lb, ub));
-			log.endl();
-		}
-		doing(verbosity, "Writing output", log);
-		write_all_output(m, out_cont, how_many, out_name, remarks);
-		done(verbosity, log);
-
-		if (how_many < 1) {
-			log << "WARNING: Could not find any conformations completely within the search space.\n"
-				<< "WARNING: Check that it is large enough for all movable atoms, including those in the flexible side chains.";
-			log.endl();
-		}
-	}
-}
-
 using json = nlohmann::json;
-void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, // m is non-const (FIXME?)
+void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref,
 	const std::vector<std::string>& out_names,
-	bool score_only, bool local_only, bool randomize_only, bool no_cache,
-	const grid_dims& gd, int exhaustiveness,
+	const grid_dims& gd,
 	const flv& weights,
-	int cpu, int seed, int verbosity, sz num_modes, fl energy_range, 
-	tee& log, int search_depth, int thread, std::string opencl_binary_path, std::vector<std::vector<std::string>> ligand_names, int rilc_bfgs,
-	const std::string& receptor_file, int pocket_rank) {
+	int seed, int verbosity, sz num_modes, fl energy_range,
+	tee& log, int search_depth, int thread, const std::string& opencl_binary_path, const std::vector<std::vector<std::string>>& ligand_names,
+	const std::string& receptor_file, int pocket_rank, OpenCLTarget target, opencl_host::Profile& profile, opencl_host::Session& session) {
+	auto phase = profile.now();
 	
 	// Use pocket_rank as needed in your procedure
     std::cout << "Using pocket rank: " << pocket_rank << std::endl;
@@ -312,9 +163,6 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 
 	weighted_terms wt(&t, weights);
 	precalculate prec(wt);
-	const fl left = 0.25;
-	const fl right = 0.25;
-	precalculate prec_widened(prec); prec_widened.widen(left, right);
 
 	done(verbosity, log);
 
@@ -331,13 +179,7 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 	}
 	else {
 		printf("Using heuristic search_depth\n");
-		for (int ligand_count = 0; ligand_count < ligand_num; ligand_count++) {
-			double tmp_steps;
-			if(rilc_bfgs==1){tmp_steps = 1;}
-			else{tmp_steps = 1;}
-			if (tmp_steps < 1) tmp_steps = 1;
-			par.mc.search_depth.push_back((int)tmp_steps);
-		}
+		par.mc.search_depth.assign(ligand_num, 1);
 	}
 	par.mc.thread = thread;
 
@@ -348,25 +190,20 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 	par.mc.min_rmsd = 1.0;
 	par.mc.num_saved_mins = 20;
 	par.mc.hunt_cap = vec(10, 10, 10);
-	par.num_tasks = exhaustiveness;
-	par.num_threads = cpu;
 	par.display_progress = (verbosity > 1);
 
 	const fl slope = 1e6; // FIXME: too large? used to be 100
 
-	std::vector<non_cache> nc;
-
-	for (int ligand_count = 0; ligand_count < ligand_num; ligand_count++) {
-		non_cache tmp(ms[ligand_count], gd, &prec, slope);
-		nc.push_back(tmp); // if gd has 0 n's, this will not constrain anything
-	}
+	auto nc = non_cache::for_batch(ms, gd, prec, slope);
 
 	doing(verbosity, "Analyzing the binding site", log);
 	cache c("scoring_function_version001", gd, slope, atom_type::XS);
 	done(verbosity, log);
 
 	std::vector<output_container> out_conts(ligand_num);
-	main_procedure_cl(c, ms, prec, par, corner1, corner2, seed, out_conts, opencl_binary_path, ligand_names, rilc_bfgs);
+	profile.host("batch_preparation", phase);
+	main_procedure_cl(c, ms, nc.front().index(), prec, par, corner1, corner2, seed, out_conts,
+					  opencl_binary_path, ligand_names, target, profile, session);
 	
 	const vec authentic_v(1000, 1000, 1000);
 	const scoring_function& sf = wt;
@@ -374,10 +211,14 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 
 	for (int ligand_count = 0; ligand_count < ligand_num; ligand_count++) {
 
-		output_container out_cont = out_conts[ligand_count];
-		model m = ms[ligand_count];
+		// The synchronous search has finished. Consume this entry and release it after writing.
+		phase = profile.now();
+		output_container out_cont;
+		out_cont.swap(out_conts[ligand_count]);
+		model m = std::move(ms[ligand_count]);
+		if (out_cont.empty()) continue; // Already reported by the OpenCL input check.
 
-		std::string name_tmp = out_names[ligand_count];
+		const std::string& name_tmp = out_names[ligand_count];
 		//int int1 = name_tmp.find("\\"); int int2 = name_tmp.find(".pdbqt");
 		std::string name_tmp2 = name_tmp.substr(name_tmp.find("\\")+1, name_tmp.length() - name_tmp.find("\\") -11);
 		std::cout << "Refining ligand " << name_tmp2 << " results...";
@@ -385,7 +226,7 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 		VINA_FOR_IN(i, out_cont)
 			refine_structure(m, prec, nc[ligand_count], out_cont[i], authentic_v, par.mc.ssd_par.bfgs_steps[ligand_count]);
 #endif
-		if (!out_cont.empty()) {
+		{
 			out_cont.sort();
 			const fl best_mode_intramolecular_energy = m.eval_intramolecular(prec, authentic_v, out_cont[0].c);
 			VINA_FOR_IN(i, out_cont)
@@ -394,13 +235,10 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 			// the order must not change because of non-decreasing g (see paper), but we'll re-sort in case g is non strictly increasing
 			out_cont.sort();
 		}
-		else{
-			std::cout << std::endl << "No results found for ligand " << name_tmp2 << std::endl << std::endl;
-			continue;
-		}
-
 		const fl out_min_rmsd = 1;
 		out_cont = remove_redundant(out_cont, out_min_rmsd);
+		profile.host("refinement", phase, ligand_count);
+		phase = profile.now();
 
 		done(verbosity, log);
 
@@ -453,17 +291,23 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 			});
 		}
 		std::cout << "Writing ligand " << output_pdbqt << " output...\n";
-		write_all_output(m, out_cont, how_many, output_pdbqt, remarks);
-		// Write JSON file
-        std::string json_file = output_pdbqt.substr(0, output_pdbqt.find_last_of('.')) + ".json";
-        std::ofstream json_out(json_file);
-        if (json_out.is_open()) {
-            json_out << output_json.dump(4);  // Pretty print with 4 spaces
-            json_out.close();
-            std::cout << "JSON file successfully saved to: " << json_file << std::endl;
-        } else {
-            std::cerr << "Failed to open JSON file for writing: " << json_file << std::endl;
-        }
+		// Python accepts complete PDBQT files from a failed NVIDIA batch. Publish this one last.
+		const std::string json_file = output_prefix + ".json";
+		const auto staging = (path(ligand_directory) / boost::filesystem::unique_path(".pv-%%%%-%%%%-%%%%")).string();
+		try {
+			write_all_output(m, out_cont, how_many, staging + ".pdbqt", remarks);
+			std::ofstream json_out(staging + ".json");
+			json_out << output_json.dump(4);
+			json_out.close();
+			if (!json_out) throw std::runtime_error("Failed to write " + json_file);
+			boost::filesystem::rename(staging + ".json", json_file);
+			boost::filesystem::rename(staging + ".pdbqt", output_pdbqt);
+		} catch (...) {
+			std::remove((staging + ".json").c_str());
+			std::remove((staging + ".pdbqt").c_str());
+			throw;
+		}
+		std::cout << "JSON file successfully saved to: " << json_file << std::endl;
 
 		if (how_many < 1) {
 			log << "WARNING: Could not find any conformations completely within the search space.\n"
@@ -472,6 +316,7 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 		}
 		done(verbosity, log);
 		std::cout << std::endl;
+		profile.host("output", phase, ligand_count);
 	}
 }
 
@@ -508,29 +353,6 @@ void check_occurrence(boost::program_options::variables_map& vm, boost::program_
 	}
 }
 
-model parse_bundle(const std::string& rigid_name, const boost::optional<std::string>& flex_name_opt, const std::vector<std::string>& ligand_names) {
-	model tmp = (flex_name_opt) ? parse_receptor_pdbqt(make_path(rigid_name), make_path(flex_name_opt.get()))
-		: parse_receptor_pdbqt(make_path(rigid_name));
-	VINA_FOR_IN(i, ligand_names)
-		tmp.append(parse_ligand_pdbqt(make_path(ligand_names[i])));
-	return tmp;
-}
-
-model parse_bundle(const std::vector<std::string>& ligand_names) {
-	VINA_CHECK(!ligand_names.empty()); // FIXME check elsewhere
-	model tmp = parse_ligand_pdbqt(make_path(ligand_names[0]));
-	VINA_RANGE(i, 1, ligand_names.size())
-		tmp.append(parse_ligand_pdbqt(make_path(ligand_names[i])));
-	return tmp;
-}
-
-model parse_bundle(const boost::optional<std::string>& rigid_name_opt, const boost::optional<std::string>& flex_name_opt, const std::vector<std::string>& ligand_names) {
-	if (rigid_name_opt)
-		return parse_bundle(rigid_name_opt.get(), flex_name_opt, ligand_names);
-	else
-		return parse_bundle(ligand_names);
-}
-
 // pocketvina.engine.run_engine starts the engine in a process group of its own (a timeout kills the whole group) and
 // sets POCKETVINA_DIE_WITH_PARENT=<its pid>: the engine is then killed with that process, also when the process is
 // killed outright (SIGKILL, a notebook kernel restart) and cannot stop the engine itself. Linux only.
@@ -549,8 +371,7 @@ static void die_with_parent() {
 #endif
 }
 
-int main(int argc, char* argv[]) {
-	die_with_parent();
+static int run_command(int argc, char* argv[], opencl_host::Session& session) {
 	clock_t start = clock();
 
 	using namespace boost::program_options;
@@ -590,7 +411,7 @@ Thank you!\n";
 	try {
 		std::string rigid_name, ligand_name, flex_name, config_name, out_name, log_name;
 		fl center_x = -8.654, center_y = 2.229, center_z = 19.715, size_x = 24.0, size_y = 26.25, size_z = 22.5;
-		int cpu = 1, seed, exhaustiveness = 1, verbosity = 2, num_modes = 20;
+		int seed, verbosity = 2, num_modes = 20;
 		fl energy_range = 2.0;
 		int search_depth = 0;
 		int thread = 5000;
@@ -605,7 +426,7 @@ Thank you!\n";
 		fl weight_hydrophobic = -0.035069;
 		fl weight_hydrogen = -0.587439;
 		fl weight_rot = 0.05846;
-		bool score_only = false, local_only = false, randomize_only = false, help = false, help_advanced = false, version = false; // FIXME
+		bool randomize_only = false, help = false, help_advanced = false, version = false; // FIXME
 
 		positional_options_description positional; // remains empty
 
@@ -620,9 +441,8 @@ Thank you!\n";
 			("thread", value<int>(&thread), "the number of computing lanes in Vina-GPU")
 			("search_depth", value<int>(&search_depth), "the number of search depth in monte carlo")
 			("opencl_binary_path", value<std::string>(&opencl_binary_path)->default_value(opencl_binary_path), "opencl precompiled binary file path")
-			("rilc_bfgs",value<int>(&rilc_bfgs)->default_value(rilc_bfgs), "rilc_bfgs enable or not")
+			("rilc_bfgs",value<int>(&rilc_bfgs)->default_value(rilc_bfgs), "compatibility option, only 1 is supported")
 			;
-		//options_description search_area("Search area (required, except with --score_only)");
 		options_description search_area("Search space (required)");
 		search_area.add_options()
 			("center_x", value<fl>(&center_x), "X coordinate of the center")
@@ -641,8 +461,6 @@ Thank you!\n";
 			;
 		options_description advanced("Advanced options (see the manual)");
 		advanced.add_options()
-			//("score_only", bool_switch(&score_only), "score only - search space can be omitted")
-			//("local_only", bool_switch(&local_only), "do local search only")
 			("randomize_only", bool_switch(&randomize_only), "randomize input, attempting to avoid clashes")
 			("weight_gauss1", value<fl>(&weight_gauss1)->default_value(weight_gauss1), "gauss_1 weight")
 			("weight_gauss2", value<fl>(&weight_gauss2)->default_value(weight_gauss2), "gauss_2 weight")
@@ -653,14 +471,13 @@ Thank you!\n";
 			;
 		options_description misc("Misc (optional)");
 		misc.add_options()
-			//("cpu", value<int>(&cpu), "the number of CPUs to use (the default is to try to detect the number of CPUs or, failing that, use 1)")
 			("seed", value<int>(&seed), "explicit random seed")
-			//("exhaustiveness", value<int>(&exhaustiveness)->default_value(1), "exhaustiveness of the global search (roughly proportional to time): 1+")
 			("num_modes", value<int>(&num_modes)->default_value(20), "maximum number of binding modes to generate")
 			("energy_range", value<fl>(&energy_range)->default_value(20.0), "maximum energy difference between the best binding mode and the worst one displayed (kcal/mol)")
 			;
 		options_description config("Configuration file (optional)");
 		config.add_options()
+			("batch-config", value<std::vector<std::string>>()->multitoken(), "run NVIDIA configurations sequentially with one context")
 			("config", value<std::string>(&config_name), "the above options can be put here")
 			;
 		options_description info("Information (optional)");
@@ -668,6 +485,10 @@ Thank you!\n";
 			("help", bool_switch(&help), "display usage summary")
 			("help_advanced", bool_switch(&help_advanced), "display usage summary with advanced options")
 			("version", bool_switch(&version), "display program version")
+			("opencl-device", value<std::string>(), "experimental AMD GPU selection (amd, pci:ADDRESS or uuid:UUID)")
+			("check-opencl", value<std::string>(), "compile the kernels for an AMD GPU and exit")
+			("list-devices", "list visible OpenCL GPUs as JSON and exit")
+			("profile", "write host and OpenCL timing records to stderr during a run")
 			;
 		options_description desc, desc_config, desc_simple;
 		desc.add(inputs).add(search_area).add(outputs).add(advanced).add(misc).add(config).add(info);
@@ -688,6 +509,52 @@ Thank you!\n";
 		catch (boost::program_options::error& e) {
 			std::cerr << "Command line parse error: " << e.what() << '\n' << "\nCorrect usage:\n" << desc_simple << '\n';
 			return 1;
+		}
+		if (vm.count("batch-config")) {
+			const auto& files = vm["batch-config"].as<std::vector<std::string>>();
+			if (argc != static_cast<int>(files.size()) + 2 || std::string(argv[1]) != "--batch-config")
+				throw usage_error("Use --batch-config followed only by configuration paths");
+			char option[] = "--config";
+			for (auto file : files) {
+				std::cout << "Running configuration " << file << std::endl;
+				char* args[] = {argv[0], option, file.data(), nullptr};
+				const int status = run_command(3, args, session);
+				if (status != 0) return status;
+			}
+			return 0;
+		}
+		if (vm.count("list-devices")) {
+			if (argc != 2) {
+				std::cerr << "Use --list-devices on its own.\n";
+				return 1;
+			}
+			try {
+				std::cout << opencl_device_inventory() << '\n';
+				return 0;
+			}
+			catch (const std::exception& e) {
+				std::cerr << "OpenCL device discovery failed: " << e.what() << '\n';
+				return 1;
+			}
+		}
+		OpenCLTarget target{};
+		if (vm.count("check-opencl") || vm.count("opencl-device")) {
+			const bool check = vm.count("check-opencl");
+			if (check && (vm.count("opencl-device") || argc != (std::string(argv[1]) == "--check-opencl" ? 3 : 2))) {
+				std::cerr << "Use --check-opencl with a single selector on its own.\n";
+				return 1;
+			}
+			try {
+				target = select_amd_gpu(vm[check ? "check-opencl" : "opencl-device"].as<std::string>());
+				if (check) {
+					check_amd_opencl(target);
+					return 0;
+				}
+			}
+			catch (const std::exception& e) {
+				std::cerr << "AMD OpenCL setup failed: " << e.what() << '\n';
+				return 1;
+			}
 		}
 		if (vm.count("config")) {
 			try {
@@ -719,8 +586,6 @@ Thank you!\n";
 			return 0;
 		}
 
-		bool search_box_needed = !score_only; // randomize_only and local_only still need the search space
-		bool output_produced = !score_only;
 		bool receptor_needed = !randomize_only;
 
 		if (receptor_needed) {
@@ -733,6 +598,8 @@ Thank you!\n";
 			std::cerr << "Missing ligand.\n" << "\nCorrect usage:\n" << desc_simple << '\n';
 			return 1;
 		}*/
+		if (rilc_bfgs != 1)
+			throw usage_error("The alternative BFGS optimizer was removed. Use rilc_bfgs=1");
 		if (vm.count("thread") <= 0) {
 			std::cerr << "Missing thread, the recommend thread value is 8000";
 			return 1;
@@ -745,12 +612,8 @@ Thank you!\n";
 			return 1;
 		}
 
-		if (cpu < 1)
-			cpu = 1;
 		if (vm.count("seed") == 0)
 			seed = auto_seed();
-		if (exhaustiveness < 1)
-			throw usage_error("exhaustiveness must be 1 or greater");
 		if (num_modes < 1)
 			throw usage_error("num_modes must be 1 or greater");
 		sz max_modes_sz = static_cast<sz>(num_modes);
@@ -770,7 +633,7 @@ Thank you!\n";
 		if (vm.count("log") > 0)
 			log.init(log_name);
 
-		if (search_box_needed) {
+		{
 			options_occurrence oo = get_occurrence(vm, search_area);
 			if (!oo.all) {
 				check_occurrence(vm, search_area);
@@ -783,7 +646,7 @@ Thank you!\n";
 
 		log << cite_message << '\n';
 
-		if (search_box_needed && size_x * size_y * size_z > 27e3) {
+		if (size_x * size_y * size_z > 27e3) {
 			log << "WARNING: The search space volume > 27000 Angstrom^3 (See FAQ)\n";
 		}
 
@@ -798,11 +661,9 @@ Thank you!\n";
 
 		if (vm.count("ligand") > 0 && vm.count("ligand_directory") <= 0) {
 			std::cout << "Using single ligand docking mode\n\n";
-			if (output_produced) { // FIXME
-				if (!vm.count("out")) {
-					out_name = default_output(ligand_name);
-					std::cout << "Output will be " << out_name << '\n';
-				}
+			if (!vm.count("out")) {
+				out_name = default_output(ligand_name);
+				std::cout << "Output will be " << out_name << '\n';
 			}
 		}
 
@@ -820,37 +681,21 @@ Thank you!\n";
 		weights.push_back(weight_hydrogen);
 		weights.push_back(5 * weight_rot / 0.1 - 1); // linearly maps onto a different range, internally. see everything.cpp
 
-		if (search_box_needed) {
+		{
 			const fl granularity = 0.375;
 			vec span(size_x, size_y, size_z);
 			vec center(center_x, center_y, center_z);
 			VINA_FOR_IN(i, gd) {
-				gd[i].n = sz(std::ceil(span[i] / granularity));
+				const auto intervals = std::ceil(span[i] / granularity);
+				if (!compute::GridLayout::valid_intervals(intervals))
+					throw usage_error("Grid axis " + std::to_string(i) + " requires 2 to " +
+						std::to_string(compute::GridLayout::max_points) + " points including both endpoints");
+				gd[i].n = sz(intervals);
 				fl real_span = granularity * gd[i].n;
 				gd[i].begin = center[i] - real_span / 2;
 				gd[i].end = gd[i].begin + real_span;
 			}
 		}
-		//if (vm.count("cpu") == 0) {
-		//	unsigned num_cpus = boost::thread::hardware_concurrency();
-		//	if (verbosity > 1) {
-		//		if (num_cpus > 0)
-		//			log << "Detected " << num_cpus << " CPU" << ((num_cpus > 1) ? "s" : "") << '\n';
-		//		else
-		//			log << "Could not detect the number of CPUs, using 1\n";
-		//	}
-		//	if (num_cpus > 0)
-		//		cpu = num_cpus;
-		//	else
-		//		cpu = 1;
-		//}
-		if (cpu < 1)
-			cpu = 1;
-		if (verbosity > 1 && exhaustiveness < cpu)
-			log << "WARNING: at low exhaustiveness, it may be impossible to utilize all CPUs\n";
-
-		
-
 		std::vector<std::vector<std::string>> ligand_names;
 		std::vector<std::string> out_names;
 		
@@ -896,19 +741,12 @@ Thank you!\n";
 			out_names.push_back(out_name);
 		}
 
+		opencl_host::Profile profile(vm.count("profile") != 0);
+		profile.begin(version_string, seed, thread, ligand_names.size());
+		const auto parse_start = profile.now();
 		doing(verbosity, "Reading input", log);
-		std::vector<model> ms;
-		std::vector<std::string> out_names_valid;
-		for (int i = 0; i < ligand_names.size(); i++) {
-			try {
-				ms.push_back(parse_bundle(rigid_name_opt, flex_name_opt, ligand_names[i]));
-				out_names_valid.push_back(out_names[i]);
-			}
-			catch (parse_error& e) {
-				std::cerr << "\nParse error on line " << e.line << " in file \"" << e.file.string() << "\": " << e.reason << '\n';
-				continue;
-			}
-		}
+		auto ms = parse_batch(rigid_name_opt, flex_name_opt, ligand_names, out_names, std::cerr);
+		profile.host("parse", parse_start);
 
 		boost::optional<model> ref;
 		done(verbosity, log);
@@ -918,11 +756,11 @@ Thank you!\n";
 		}
 
 		main_procedure(ms, ref,
-			out_names_valid,
-			score_only, local_only, randomize_only, false, // no_cache == false
-			gd, exhaustiveness,
+			out_names,
+			gd,
 			weights,
-			cpu, seed, verbosity, max_modes_sz, energy_range, log, search_depth, thread, opencl_binary_path, ligand_names, rilc_bfgs, rigid_name, pocket_rank);
+			seed, verbosity, max_modes_sz, energy_range, log, search_depth, thread, opencl_binary_path, ligand_names, rigid_name, pocket_rank, target, profile, session);
+		profile.complete(ms.size());
 	}
 	catch (file_error& e) {
 		std::cerr << "\n\nError: could not open \"" << e.name.string() << "\" for " << (e.in ? "reading" : "writing") << ".\n";
@@ -962,15 +800,12 @@ Thank you!\n";
 
 	clock_t end = clock();
 
-#ifdef TIME_ANALYSIS
-	std::ofstream file("gpu_runtime.log", std::ios::app);
-	if (file.is_open())
-	{
-		file << "QuickVina 2-GPU3 total runtime = " << (double)(end - start) / CLOCKS_PER_SEC << " s" << std::endl;
-		file.close();
-	}
-#endif
-
 	std::cout << "QuickVina 2-GPU3 total runtime = " << (double)(end - start) / CLOCKS_PER_SEC << " s" << std::endl;
-	//getchar();
+	return 0;
+}
+
+int main(int argc, char* argv[]) {
+	die_with_parent();
+	opencl_host::Session session;
+	return run_command(argc, argv, session);
 }

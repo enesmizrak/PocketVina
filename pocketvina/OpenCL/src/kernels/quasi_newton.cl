@@ -9,7 +9,7 @@ inline int num_atom_types(int atu) {
 	case 1: return AD_TYPE_SIZE;
 	case 2: return XS_TYPE_SIZE;
 	case 3: return SY_TYPE_SIZE;
-	default: printf("Kernel1:num_atom_types() ERROR!"); return INFINITY;
+	default: PV_PRINTF("Kernel1:num_atom_types() ERROR!"); return INFINITY;
 	}
 }
 
@@ -23,7 +23,7 @@ inline float elementwise_product_sum(const float* a, const float* b) {
 	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
-inline float access_m_data(__constant float* m_data, int m_i, int m_j, int i, int j, int k) {
+inline float access_m_data(__global const float* m_data, int m_i, int m_j, int i, int j, int k) {
 	return m_data[i + m_i * (j + m_j * k)];
 }
 
@@ -46,7 +46,7 @@ inline void curl_without_deriv(float* e, float v, const float epsilon_fl) {
 	}
 }
 
-float g_evaluate(			__constant	grid_cl*	g,
+float g_evaluate(			__global const	grid_cl*	g, __global const float* payload,
 					const				float*		m_coords,			// double[3]
 					const				float		slope,				// double
 					const				float		v,					// double
@@ -56,7 +56,7 @@ float g_evaluate(			__constant	grid_cl*	g,
 	int m_i = g->m_i;
 	int m_j = g->m_j;
 	int m_k = g->m_k;
-	if(m_i * m_j * m_k == 0)printf("\nkernel2: g_evaluate ERROR!#1");
+	if(m_i * m_j * m_k == 0)PV_PRINTF("\nkernel2: g_evaluate ERROR!#1");
 	float tmp_vec[3] = { m_coords[0] - g->m_init[0],m_coords[1] - g->m_init[1] ,m_coords[2] - g->m_init[2] };
 	float tmp_vec2[3] = { g->m_factor[0],g->m_factor[1] ,g->m_factor[2] };
 	float s[3];
@@ -67,7 +67,8 @@ float g_evaluate(			__constant	grid_cl*	g,
 	int a[3];
 	int m_data_dims[3] = { m_i,m_j,m_k };
 	for (int i = 0; i < 3; i++){
-		if (s[i] < 0) {
+		// Keep a NaN coordinate out of the float-to-index conversion.
+		if (!(s[i] >= 0)) {
 			miss[i] = -s[i];
 			region[i] = -1;
 			a[i] = 0;
@@ -76,7 +77,7 @@ float g_evaluate(			__constant	grid_cl*	g,
 		else if (s[i] >= g->m_dim_fl_minus_1[i]) {
 			miss[i] = s[i] - g->m_dim_fl_minus_1[i];
 			region[i] = 1;
-			if (m_data_dims[i] < 2)printf("\nKernel2: g_evaluate ERROR!#2");
+			if (m_data_dims[i] < 2)PV_PRINTF("\nKernel2: g_evaluate ERROR!#2");
 			a[i] = m_data_dims[i] - 2;
 			s[i] = 1;
 		}
@@ -85,15 +86,15 @@ float g_evaluate(			__constant	grid_cl*	g,
 			a[i] = (int)s[i];
 			s[i] -= a[i];
 		}
-		if (s[i] < 0)printf("\nKernel2: g_evaluate ERROR!#3");
-		if (s[i] > 1)printf("\nKernel2: g_evaluate ERROR!#4");
-		if (a[i] < 0)printf("\nKernel2: g_evaluate ERROR!#5");
-		if (a[i] + 1 >= m_data_dims[i])printf("\nKernel2: g_evaluate ERROR!#5");
+		if (s[i] < 0)PV_PRINTF("\nKernel2: g_evaluate ERROR!#3");
+		if (s[i] > 1)PV_PRINTF("\nKernel2: g_evaluate ERROR!#4");
+		if (a[i] < 0)PV_PRINTF("\nKernel2: g_evaluate ERROR!#5");
+		if (a[i] + 1 >= m_data_dims[i])PV_PRINTF("\nKernel2: g_evaluate ERROR!#5");
 	}
 
 	float tmp_m_factor_inv[3] = { g->m_factor_inv[0],g->m_factor_inv[1],g->m_factor_inv[2] };
 	const float penalty = slope * elementwise_product_sum(miss, tmp_m_factor_inv);
-	if (penalty <= -epsilon_fl)printf("\nKernel2: g_evaluate ERROR!#6");
+	if (penalty <= -epsilon_fl)PV_PRINTF("\nKernel2: g_evaluate ERROR!#6");
 
 	const int x0 = a[0];
 	const int y0 = a[1];
@@ -103,17 +104,16 @@ float g_evaluate(			__constant	grid_cl*	g,
 	const int y1 = y0 + 1;
 	const int z1 = z0 + 1;
 
-	//const float f000 = access_m_data(g->m_data, m_i, m_j, x0, y0, z0);
-	//const float f100 = access_m_data(g->m_data, m_i, m_j, x1, y0, z0);
-	//const float f010 = access_m_data(g->m_data, m_i, m_j, x0, y1, z0);
-	//const float f110 = access_m_data(g->m_data, m_i, m_j, x1, y1, z0);
-	//const float f001 = access_m_data(g->m_data, m_i, m_j, x0, y0, z1);
-	//const float f101 = access_m_data(g->m_data, m_i, m_j, x1, y0, z1);
-	//const float f011 = access_m_data(g->m_data, m_i, m_j, x0, y1, z1);
-	//const float f111 = access_m_data(g->m_data, m_i, m_j, x1, y1, z1);
+
+
+
+
+
+
+
 
 	int base = (x0 + m_i * (y0 + m_j * z0)) * 8;
-	__constant float* base_ptr = &g->m_data[base];
+	__global const float* base_ptr = payload + g->offset + base;
 
 	const float f000 = *base_ptr;
 	const float f100 = *(base_ptr + 1);
@@ -188,7 +188,7 @@ float g_evaluate(			__constant	grid_cl*	g,
 		return f + penalty;
 	}	
 	else {  // none valid pointer
-		printf("\nKernel2: g_evaluate ERROR!#7");
+		PV_PRINTF("\nKernel2: g_evaluate ERROR!#7");
 		curl_without_deriv(&f, v, epsilon_fl);
 		return f + penalty;
 	}
@@ -198,7 +198,8 @@ float g_evaluate(			__constant	grid_cl*	g,
 float ig_eval_deriv(						output_type_cl*		x,
 											change_cl*			g, 
 						const				float				v,
-								__constant	grids_cl*			grids,
+								__global const	grids_cl*			grids,
+                            __global const float* payload,
 											m_cl*				m,
 						const				float				epsilon_fl
 ) {
@@ -212,7 +213,7 @@ float ig_eval_deriv(						output_type_cl*		x,
 		}
 		float deriv[3];
 
-		e = e + g_evaluate(&grids->grids[t], m->m_coords.coords[i], grids->slope, v, deriv, epsilon_fl);
+		e = e + g_evaluate(&grids->grids[t], payload, m->m_coords.coords[i], grids->slope, v, deriv, epsilon_fl);
 
 		for (int j = 0; j < 3; j++) m->minus_forces.coords[i][j] = deriv[j];
 	}
@@ -239,7 +240,7 @@ inline void quaternion_to_r3(const float* q, float* orientation_m) {
 
 	//Omit assert(eq(aa + bb + cc + dd, 1));
 	matrix tmp;
-	mat_init(&tmp, 0); // matrix with fixed dimension 3(here we treate this as a regular matrix(not triangular matrix!))
+
 
 	matrix_set_element(&tmp, 3, 0, 0,		(aa + bb - cc - dd)	);
 	matrix_set_element(&tmp, 3, 0, 1, 2 *	(-ad + bc)			);
@@ -294,7 +295,7 @@ inline void angle_to_quaternion2(				float*		out,
 									const		float*		axis,
 												float		angle
 ) {
-	if (norm3(axis) - 1 >= 0.001)printf("\nkernel2: angle_to_quaternion() ERROR!"); // Replace assert(eq(axis.norm(), 1));
+	if (norm3(axis) - 1 >= 0.001)PV_PRINTF("\nkernel2: angle_to_quaternion() ERROR!"); // Replace assert(eq(axis.norm(), 1));
 	normalize_angle(&angle);
 	float c = cos(angle / 2);
 	float s = sin(angle / 2);
@@ -366,21 +367,21 @@ void set(	const				output_type_cl* x,
 void p_eval_deriv(						float*		out,
 										int			type_pair_index,
 										float		r2,
-							__constant	pre_cl*		pre,
+							__global const	pre_cl*		pre,
 					const				float		epsilon_fl
 ) {
 	const float cutoff_sqr = pre->m_cutoff_sqr;
-	if(r2 > cutoff_sqr) printf("\nkernel2: p_eval_deriv() ERROR!");
-	__constant p_m_data_cl* tmp = &pre->m_data[type_pair_index];
+	if(r2 > cutoff_sqr) PV_PRINTF("\nkernel2: p_eval_deriv() ERROR!");
+	__global const p_m_data_cl* tmp = &pre->m_data[type_pair_index];
 	float r2_factored = tmp->factor * r2;
-	if (r2_factored + 1 >= SMOOTH_SIZE) printf("\nkernel2: p_eval_deriv() ERROR!");
+	if (r2_factored + 1 >= SMOOTH_SIZE) PV_PRINTF("\nkernel2: p_eval_deriv() ERROR!");
 	int i1 = (int)(r2_factored);
 	int i2 = i1 + 1;
-	if (i1 >= SMOOTH_SIZE || i1 < 0)printf("\n kernel2: p_eval_deriv() ERROR!");
-	if (i2 >= SMOOTH_SIZE || i2 < 0)printf("\n : p_eval_deriv() ERROR!");
+	if (i1 >= SMOOTH_SIZE || i1 < 0)PV_PRINTF("\n kernel2: p_eval_deriv() ERROR!");
+	if (i2 >= SMOOTH_SIZE || i2 < 0)PV_PRINTF("\n : p_eval_deriv() ERROR!");
 	float rem = r2_factored - i1;
-	if (rem < -epsilon_fl)printf("\nkernel2: p_eval_deriv() ERROR!");
-	if (rem >= 1 + epsilon_fl)printf("\nkernel2: p_eval_deriv() ERROR!");
+	if (rem < -epsilon_fl)PV_PRINTF("\nkernel2: p_eval_deriv() ERROR!");
+	if (rem >= 1 + epsilon_fl)PV_PRINTF("\nkernel2: p_eval_deriv() ERROR!");
 	float p1[2] = { tmp->smooth[i1][0], tmp->smooth[i1][1] };
 	float p2[2] = { tmp->smooth[i2][0], tmp->smooth[i2][1] };
 	float e = p1[0] + rem * (p2[0] - p1[0]);
@@ -397,9 +398,9 @@ inline void curl(float* e, float* deriv, float v, const float epsilon_fl) {
 	}
 }
 
-float eval_interacting_pairs_deriv(			__constant	pre_cl*			pre,
+float eval_interacting_pairs_deriv(			__global const	pre_cl*			pre,
 									const				float			v,
-									const				lig_pairs_cl*   pairs,
+									__global const lig_pairs_cl* pairs,
 									const			 	m_coords_cl*	m_coords,
 														m_minus_forces* minus_forces,
 									const				float			epsilon_fl
@@ -509,8 +510,10 @@ void POT_deriv(	const					m_minus_forces* minus_forces,
 float m_eval_deriv(						output_type_cl*		c,
 										change_cl*			g,
 										m_cl*				m,
-							__constant	pre_cl*				pre,
-							__constant	grids_cl*			grids,
+                            __global const lig_pairs_cl* pairs,
+							__global const	pre_cl*				pre,
+							__global const	grids_cl*			grids,
+                            __global const float* payload,
 					const	__global	float*				v,
 					const				float				epsilon_fl
 ) {
@@ -519,14 +522,14 @@ float m_eval_deriv(						output_type_cl*		c,
 	float e = ig_eval_deriv(	c,
 								g, 
 								v[1],				
-								grids,
+								grids, payload,
 								m,
 								epsilon_fl							
 							);
 	
 	e += eval_interacting_pairs_deriv(	pre,
 										v[0],
-										&m->ligand.pairs,
+										pairs,
 										&m->m_coords,
 										&m->minus_forces,
 										epsilon_fl
@@ -539,41 +542,6 @@ float m_eval_deriv(						output_type_cl*		c,
 
 
 // Only support one ligand, no flex !
-inline float find_change_index_read(const change_cl* g, int index, int lig_torsion_size) {
-	if (index < 3)return g->position[index];
-	index -= 3;
-	if (index < 3)return g->orientation[index];
-	index -= 3;
-	if (index < lig_torsion_size)return g->lig_torsion[index]; 
-	printf("\nKernel2:find_change_index_read() ERROR!"); // Shouldn't be here
-	return -1;
-}
-
-inline void find_change_index_write(change_cl* g, int index, float data, int lig_torsion_size) {
-	if (index < 3) { g->position[index] = data; return; }
-	index -= 3;
-	if (index < 3) { g->orientation[index] = data; return; }
-	index -= 3;
-	if (index < lig_torsion_size) { g->lig_torsion[index] = data; return; } 
-	printf("\nKernel2:find_change_index_write() ERROR!"); // Shouldn't be here
-}
-
-void minus_mat_vec_product(	const		matrix*		h,
-							const		change_cl*	in,
-										change_cl*  out,
-							const		int			lig_torsion_size
-) {
-	int n = h->dim;
-	for (int i = 0; i < n; i++) {
-		float sum = 0;
-		for (int j = 0; j < n; j++) {
-			sum += h->data[index_permissive(h, i, j)] * find_change_index_read(in, j, lig_torsion_size);
-		}
-		find_change_index_write(out, i, -sum, lig_torsion_size);
-	}
-}
-
-
 inline float scalar_product(	const	change_cl*	a,
 								const	change_cl*	b,
 								const	int			n,
@@ -613,8 +581,10 @@ inline float to_norm(const change_cl* in, const int n, const int torsion_size)
 }
 
 inline int line_search_lewisoverton(					m_cl* 			m,
-										__constant 		pre_cl* 		pre,
-										__constant 		grids_cl* 		grids,
+                            __global const lig_pairs_cl* pairs,
+										__global const 		pre_cl* 		pre,
+										__global const 		grids_cl* 		grids,
+                            __global const float* payload,
 														int 			n,
 														float* 			stp,
 														output_type_cl* x,
@@ -655,9 +625,9 @@ inline int line_search_lewisoverton(					m_cl* 			m,
 		/* Evaluate the function and gradient values. */
 		*f = m_eval_deriv(x,
 			g,
-			m,
+			m, pairs,
 			pre,
-			grids,
+			grids, payload,
 			hunt_cap,
 			epsilon_fl
 		);
@@ -698,90 +668,16 @@ inline int line_search_lewisoverton(					m_cl* 			m,
 	}
 }
 
-float line_search(					 	m_cl*				m,
-							__constant	pre_cl*				pre,
-							__constant	grids_cl*			grids,
-										int					n,
-					const				output_type_cl*		x,
-					const				change_cl*			g,
-					const				float				f0,
-					const				change_cl*			p,
-										output_type_cl*		x_new,
-										change_cl*			g_new,
-										float*				f1,
-					const				float				epsilon_fl,
-					const	__global	float*				hunt_cap,
-					const				int					lig_torsion_size
-) {
-	const float c0 = 0.0001;
-	const int max_trials = 10;
-	const float multiplier = 0.5;
-	float alpha = 1;
-
-	const float pg = scalar_product(p, g, n, lig_torsion_size);
-
-	for (int trial = 0; trial < max_trials; trial++) {
-
-		*x_new =  *x;
-
-		output_type_cl_increment(x_new, p, alpha, epsilon_fl, lig_torsion_size);
-
-		*f1 =  m_eval_deriv(x_new,
-							g_new,
-							m,
-							pre,
-							grids,
-							hunt_cap,
-							epsilon_fl
-							);
-
-		if (*f1 - f0 < c0 * alpha * pg)
-			break;
-		alpha *= multiplier;
-	}
-	return alpha;
-}
-
-
-bool bfgs_update(			matrix*			h,
-					const	change_cl*		p,
-					const	change_cl*		y,
-					const	float			alpha,
-					const	mis_cl*			mis,
-					const	int				torsion_size
-) {
-	const float yp = scalar_product(y, p, h->dim, torsion_size);
-
-	if (alpha * yp < mis->epsilon_fl) return false;
-
-	change_cl minus_hy = *y;
-	minus_mat_vec_product(h, y, &minus_hy, torsion_size);
-	const float yhy = -scalar_product(y, &minus_hy, h->dim, torsion_size);
-	const float r = 1 / (alpha * yp);
-	const int n = 6 + torsion_size;
-	int s = torsion_size;
-	for (int i = 0; i < n; i++) {
-		for (int j = i; j < n; j++) {
-			float tmp = alpha * r * (find_change_index_read(&minus_hy, i, s) * find_change_index_read(p, j,s)
-									+ find_change_index_read(&minus_hy, j, s) * find_change_index_read(p, i,s)) +
-									+alpha * alpha * (r * r * yhy + r) * find_change_index_read(p, i,s) * find_change_index_read(p, j, s);
-
-			h->data[i + j * (j + 1) / 2] += tmp;
-		}
-	}
-
-	return true;
-}
-
 void rilc_bfgs(						output_type_cl* 	x,
 								change_cl* 			g,
 								m_cl* 				m_cl_gpu,
-					__constant	pre_cl* 			p_cl_gpu,
-					__constant	grids_cl* 			ig_cl_gpu,
+                            __global const lig_pairs_cl* pairs,
+					__global const	pre_cl* 			p_cl_gpu,
+					__global const	grids_cl* 			ig_cl_gpu,
+                            __global const float* payload,
 			const	__global	mis_cl*				mis,
 			const				int					torsion_size,
-			const				int					max_steps,
-					__private 	visited_cl* 		visited
+			const				int					max_steps
 )
 {
 	output_type_cl xp = *x;
@@ -792,20 +688,16 @@ void rilc_bfgs(						output_type_cl* 	x,
 	// rilc_bfgs init
 	int k, ls;
 	float step, fx, ys, yy, step_min, step_max;
-	float beta = 0, cau;
-	float lm_s_dot_d, cau_t;
-	float d_update_tmp = 0;
-
-
-	float lm_alpha = 0;
-	float lm_s[MAX_HESSIAN_MATRIX_SIZE] = { 0 };
-	float lm_y[MAX_HESSIAN_MATRIX_SIZE] = { 0 };
-	float lm_ys = 0;
+	float cau, cau_t;
+	// These are vectors, not packed Hessians. Both active prefixes are
+	// overwritten before use, including on the first accepted step.
+	float lm_s[6 + MAX_NUM_OF_LIG_TORSION];
+	float lm_y[6 + MAX_NUM_OF_LIG_TORSION];
 	fx = m_eval_deriv(	x,
 						g,
-						m_cl_gpu,
+						m_cl_gpu, pairs,
 						p_cl_gpu,
-						ig_cl_gpu,
+						ig_cl_gpu, payload,
 						mis->hunt_cap,
 						mis->epsilon_fl
 	);
@@ -837,9 +729,9 @@ void rilc_bfgs(						output_type_cl* 	x,
 			fxp = fx;
 
 
-			ls = line_search_lewisoverton(m_cl_gpu,
+			ls = line_search_lewisoverton(m_cl_gpu, pairs,
 				p_cl_gpu,
-				ig_cl_gpu,
+				ig_cl_gpu, payload,
 				n,
 				&step,
 				x,
@@ -887,7 +779,7 @@ void rilc_bfgs(						output_type_cl* 	x,
 				yy += lm_y[i] * lm_y[i];
 			}
 
-			lm_ys = ys;
+
 
 			/* Compute the negative of gradients. */
 			// d = -g
@@ -905,41 +797,8 @@ void rilc_bfgs(						output_type_cl* 	x,
 			// CAUTIOUS_FACTOR
 			cau = cau * 1.0e-6;
 
-			if (ys > cau) {
-				/* \alpha_{j} = \rho_{j} s^{t}_{j} \cdot q_{k+1}. */
-				lm_s_dot_d = 0;
-				for (int a = 0; a < n; a++)
-				{
-					lm_s_dot_d = lm_s_dot_d + lm_s[a] * find_change_index_read(&d, a, torsion_size);
-				}
-				lm_alpha = lm_s_dot_d / lm_ys;
-				for (int b = 0; b < n; b++)
-				{
-					float mimus_lm_alpha_mulit_lm_y = (-lm_alpha * lm_y[b]);
-					find_change_index_write(&d, b, find_change_index_read(&d, b, torsion_size) + lm_alpha * lm_y[b], torsion_size);
-				}
-
-
-				// d *= ys / yy;
-				for (int i = 0; i < n; i++)
-				{
-					find_change_index_write(&d, i, find_change_index_read(&d, i, torsion_size) * (ys / yy), torsion_size);
-				}
-
-				beta = 0;
-				for (int a = 0; a < n; a++)
-				{
-					beta += (lm_y[a] * find_change_index_read(&d, a, torsion_size));
-				}
-				beta /= lm_ys;
-
-
-				for (int i = 0; i < n; i++)
-				{
-					find_change_index_write(&d, i, find_change_index_read(&d, i, torsion_size) + ((lm_alpha - beta) * lm_s[i]), torsion_size);
-				}
-
-			}
+			if (ys > cau)
+				rilc_direction(&d, lm_s, lm_y, ys, yy, torsion_size);
 			step = 1.0;
 		}
 
@@ -958,102 +817,4 @@ void rilc_bfgs(						output_type_cl* 	x,
 
 	// write output_type_cl energy
 	x->e = fx;
-}
-
-
-void bfgs(					output_type_cl*			x,
-								change_cl*			g,
-								m_cl*				m,
-					__constant	pre_cl*				pre,
-					__constant	grids_cl*			grids,
-			const	__global	mis_cl*				mis,
-			const				int					torsion_size,
-			const				int					max_bfgs_steps,
-			 		__private 	visited_cl*         visited
-) 
-{
-	int lig_torsion_size = torsion_size;
-	int n = 3 + 3 + lig_torsion_size; // the dimensions of matirx
-
-	matrix h;
-	matrix_init(&h, n, 0);
-	matrix_set_diagonal(&h, 1);
-
-	change_cl g_new = *g;
-
-	output_type_cl x_new = *x ;
-	float f0 = m_eval_deriv(	x,
-								g,
-								m,
-								pre,
-								grids,
-								mis->hunt_cap,
-								mis->epsilon_fl
-							);
-	if (!interesting(x, f0, g, visited, torsion_size)) {
-		//return f0;
-		x->e = f0;
-	}
-	else
-	{
-		add(visited, x, f0, g, lig_torsion_size);
-		float f_orig = f0;
-
-		change_cl g_orig = *g;
-		output_type_cl x_orig = *x;
-
-		change_cl p = *g;
-
-		for (int step = 0; step < max_bfgs_steps; step++) {
-
-			minus_mat_vec_product(&h, g, &p, torsion_size);
-			float f1 = 0;
-
-			const float alpha = line_search(	m,
-												pre,
-												grids,
-												n,
-												x,
-												g,
-												f0,
-												&p,
-												&x_new,
-												&g_new,
-												&f1,
-												mis->epsilon_fl,
-												mis->hunt_cap,
-												torsion_size
-											);
-			
-			change_cl y = g_new;
-			// subtract_change
-			for (int i = 0; i < n; i++) {
-				float tmp = find_change_index_read(&y, i, torsion_size) - find_change_index_read(g, i, torsion_size);
-				find_change_index_write(&y, i, tmp, torsion_size);
-			}
-			
-			f0 = f1;
-			*x = x_new;
-			if (!(sqrt(scalar_product(g, g, n, torsion_size)) >= 1e-5))break;
-			*g = g_new;
-
-			if (step == 0) {
-				float yy = scalar_product(&y, &y, n, torsion_size);
-				if (fabs(yy) > mis->epsilon_fl) {
-					matrix_set_diagonal(&h, alpha * scalar_product(&y, &p, n, torsion_size) / yy);
-				}
-			}
-			bool h_updated = bfgs_update(&h, &p, &y, alpha, mis, torsion_size);
-		}
-
-		if (!(f0 <= f_orig)) {
-			f0 = f_orig;
-			*x = x_orig;
-			*g = g_orig;
-		}
-
-		// write output_type_cl energy
-		x->e = f0;
-	}
-	
 }

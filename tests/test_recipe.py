@@ -151,6 +151,7 @@ def test_source_filter_has_everything_the_packages_are_built_from(recipe):
     # what neither package is built from: the prebuilt engine, kernel binaries, Boost/P2Rank trees of older installs,
     # and rattler-build output folders inside the checkout (recipe/README.md's conda-bld/, the default ./output)
     for path in ("pocketvina/PocketVina-GPU", "pocketvina/Kernel1_Opt.bin", "pocketvina/boost_1_77_0/boost/config.hpp",
+                 "pocketvina/boost_1_93_0/include/boost/config.hpp", "pocketvina/.boost-build-temp/boost.tar.gz",
                  "pocketvina/p2rank_2.5/prank", "pocketvina/QuickVina2-GPU-2-1/Kernel1_Opt.bin", "tests/conftest.py",
                  "benchmark/utils/x.py", "example/ligands.txt", "test/x.py",
                  "conda-bld/noarch/pocketvina-0.4.9-pyh4616a5c_0.conda",
@@ -220,7 +221,7 @@ def _host_prefix(root: Path) -> Path:
     (root / "include" / "boost").mkdir(parents=True)
     (root / "include" / "CL").mkdir()
     (root / "lib").mkdir()
-    for lib in ("boost_program_options", "boost_filesystem", "boost_thread", "OpenCL"):
+    for lib in ("boost_program_options", "boost_filesystem", "OpenCL"):
         (root / "lib" / f"lib{lib}.so").write_bytes(b"")
     return root
 
@@ -260,7 +261,8 @@ def test_build_engine_script(tmp_path):
         p.name for p in (PACKAGE_DIR / "OpenCL" / "inc").iterdir())
 
     (cmd,) = log.read_text().splitlines()
-    assert f"-I{prefix}/include" in cmd and f"-L{prefix}/lib" in cmd and "-lboost_thread" in cmd
+    assert f"-I{prefix}/include" in cmd and f"-L{prefix}/lib" in cmd and "-lboost_thread" not in cmd
+    assert "-lboost_program_options" in cmd and "-lboost_filesystem" in cmd and "-lpthread" in cmd
     assert "-lboost_system" not in cmd and f"-Wl,-rpath,{prefix}/lib" in cmd and "libs/thread" not in cmd
     assert cmd.startswith("-o PocketVina-GPU -O2 ")  # CXXFLAGS of the compiler package only: no include folder added
 

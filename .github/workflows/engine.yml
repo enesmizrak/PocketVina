@@ -4,17 +4,63 @@ name: Engine
 # with conda-forge's compiler, Boost (libboost-devel, linked dynamically) and OpenCL ICD loader + headers (ocl-icd,
 # opencl-headers), then `make install`. (The conda package pocketvina-engine, built by release.yml, runs the same
 # Makefile through recipe/build_engine.sh, with the Boost of conda-forge's rdkit builds (recipe/recipe.yaml).)
-# The runner has no GPU, so the engine is only run with --version and --help, which need no OpenCL device. A full C++
-# build: only on main (when the engine sources change), v* tags and manual runs.
+# Exercise device discovery with simulated platforms and a real loader with no ICDs.
 on:
   push:
     branches: [main]
     tags: ["v*"]  # path filters are not evaluated for tags
     paths:
+      - "Dockerfile"
+      - "notebooks/colab_setup.py"
       - "pocketvina/Makefile"
       - "pocketvina/main/**"
       - "pocketvina/lib/**"
       - "pocketvina/OpenCL/**"
+      - "tests/receptor_batch.cpp"
+      - "tests/data/legacy_run/batch_1/*.pdbqt"
+      - "tests/data/legacy_run/proteins/structures/*.pdbqt"
+      - "tests/opencl_devices.cpp"
+      - "tests/opencl_lanes.cpp"
+      - "tests/opencl_mutation.cpp"
+      - "tests/opencl_grid.cpp"
+      - "tests/rilc_direction.cpp"
+      - "tests/opencl_session.cpp"
+      - "tests/compute.cpp"
+      - "tests/relations.cpp"
+      - "tests/opencl_source.cpp"
+      - "tests/opencl_input.cpp"
+      - "tests/opencl_profile.cpp"
+      - "tests/opencl_progress.cpp"
+      - "tests/opencl_resources.cpp"
+      - "tests/amd_opencl.cpp"
+      - "tests/amd_memory.cpp"
+      - ".github/workflows/engine.yml"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - "notebooks/colab_setup.py"
+      - "pocketvina/Makefile"
+      - "pocketvina/main/**"
+      - "pocketvina/lib/**"
+      - "pocketvina/OpenCL/**"
+      - "tests/receptor_batch.cpp"
+      - "tests/data/legacy_run/batch_1/*.pdbqt"
+      - "tests/data/legacy_run/proteins/structures/*.pdbqt"
+      - "tests/opencl_devices.cpp"
+      - "tests/opencl_lanes.cpp"
+      - "tests/opencl_mutation.cpp"
+      - "tests/opencl_grid.cpp"
+      - "tests/rilc_direction.cpp"
+      - "tests/opencl_session.cpp"
+      - "tests/compute.cpp"
+      - "tests/relations.cpp"
+      - "tests/opencl_source.cpp"
+      - "tests/opencl_input.cpp"
+      - "tests/opencl_profile.cpp"
+      - "tests/opencl_progress.cpp"
+      - "tests/opencl_resources.cpp"
+      - "tests/amd_opencl.cpp"
+      - "tests/amd_memory.cpp"
       - ".github/workflows/engine.yml"
   workflow_dispatch:
 
@@ -26,6 +72,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  static:
+    name: Build (static Boost from source)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the Colab engine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ocl-icd-opencl-dev wget
+          make -C pocketvina boost
+          make -C pocketvina clean
+          make -C pocketvina OPENCL_ROOT=/usr
+          pocketvina/PocketVina-GPU --version
+          readelf -d pocketvina/PocketVina-GPU > "$RUNNER_TEMP/engine-dynamic.txt"
+          if grep -F 'libboost_' "$RUNNER_TEMP/engine-dynamic.txt"; then
+            echo "::error::Static build unexpectedly requires a Boost shared library"
+            exit 1
+          fi
+
   build:
     name: Build (conda-forge Boost + ocl-icd)
     runs-on: ubuntu-latest
@@ -43,7 +109,8 @@ jobs:
           create-args: >-
             make
             cxx-compiler>=2
-            libboost-devel
+            clang>=21
+            libboost-devel=1.93.*
             ocl-icd
             opencl-headers
           condarc: |
@@ -55,6 +122,82 @@ jobs:
           make -C pocketvina print BOOST_ROOT="$CONDA_PREFIX" OPENCL_ROOT="$CONDA_PREFIX"
           command -v "${CXX:-gcc}"
           "${CXX:-gcc}" --version
+      - name: Compile OpenCL C with and without generic pointers
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG tests/opencl_source.cpp -o "$RUNNER_TEMP/test-source"
+          "$RUNNER_TEMP/test-source" "$RUNNER_TEMP"
+          flags=(--no-default-config --target=spir64 -x cl -cl-std=CL3.0 -cl-single-precision-constant -Werror -fsyntax-only)
+          sources=("$RUNNER_TEMP/kernel1.cl" "$RUNNER_TEMP/kernel2.cl")
+          clang "${flags[@]}" -cl-unsafe-math-optimizations -cl-mad-enable "${sources[@]}"
+          clang "${flags[@]}" -DPV_AMD -Xclang \
+            -cl-ext=-__opencl_c_generic_address_space,-__opencl_c_device_enqueue,-__opencl_c_pipes "${sources[@]}"
+      - name: Check batch parsing and receptor index reuse without a driver
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/receptor-XXXXXXXX")
+          "${CXX:-g++}" -std=c++17 -O0 -UNDEBUG -I"$CONDA_PREFIX/include" -Ipocketvina/lib \
+            tests/receptor_batch.cpp pocketvina/lib/{model,quaternion,random,my_pid,everything,terms,weighted_terms,non_cache,szv_grid}.cpp \
+            -L"$CONDA_PREFIX/lib" -lboost_filesystem -pthread -o "$scratch/test-batch"
+          timeout 45s "$scratch/test-batch" "$scratch"
+      - name: Check progress shutdown and exception handling
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG -pthread tests/opencl_progress.cpp -o "$RUNNER_TEMP/test-progress"
+          timeout 20s "$RUNNER_TEMP/test-progress"
+      - name: Check per-input error handling
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG tests/opencl_input.cpp -o "$RUNNER_TEMP/opencl_input"
+          "$RUNNER_TEMP/opencl_input"
+      - name: Check compact relation layout without OpenCL
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG tests/relations.cpp -o "$RUNNER_TEMP/relations"
+          "$RUNNER_TEMP/relations"
+      - name: Check portable grid and memory calculations
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG tests/compute.cpp -o "$RUNNER_TEMP/compute"
+          "$RUNNER_TEMP/compute"
+      - name: Check context reuse and device changes
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG -DCL_TARGET_OPENCL_VERSION=300 -I"$CONDA_PREFIX/include" -Ipocketvina/OpenCL/inc tests/opencl_session.cpp -o "$RUNNER_TEMP/opencl_session"
+          "$RUNNER_TEMP/opencl_session"
+      - name: Check the RILC direction against a dense inverse BFGS update
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG tests/rilc_direction.cpp -o "$RUNNER_TEMP/rilc_direction"
+          "$RUNNER_TEMP/rilc_direction"
+      - name: Check optional profiling without a driver
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG -DCL_TARGET_OPENCL_VERSION=300 -DNVIDIA_PLATFORM -DOPENCL_3_0 \
+            -I"$CONDA_PREFIX/include" -Ipocketvina/OpenCL/inc tests/opencl_profile.cpp \
+            pocketvina/OpenCL/src/wrapcl.cpp -L"$CONDA_PREFIX/lib" -lOpenCL -o "$RUNNER_TEMP/test-profile"
+          timeout 20s "$RUNNER_TEMP/test-profile"
+      - name: Check grid transfers without a driver
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG -DCL_TARGET_OPENCL_VERSION=300 -DNVIDIA_PLATFORM -DOPENCL_3_0 \
+            -I"$CONDA_PREFIX/include" -Ipocketvina/OpenCL/inc tests/opencl_grid.cpp \
+            pocketvina/OpenCL/src/wrapcl.cpp -L"$CONDA_PREFIX/lib" -lOpenCL -o "$RUNNER_TEMP/test-grid"
+          timeout 20s "$RUNNER_TEMP/test-grid"
+      - name: Check OpenCL cleanup and cache rejection without a driver
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG -DCL_TARGET_OPENCL_VERSION=300 -DNVIDIA_PLATFORM -DOPENCL_3_0 \
+            -I"$CONDA_PREFIX/include" -Ipocketvina/OpenCL/inc tests/opencl_resources.cpp \
+            pocketvina/OpenCL/src/wrapcl.cpp -L"$CONDA_PREFIX/lib" -lOpenCL -o "$RUNNER_TEMP/test-resources"
+          cd "$RUNNER_TEMP"
+          timeout 20s ./test-resources
+      - name: Check device selection, dispatch and output validation without a driver
+        run: |
+          "${CXX:-g++}" -std=c++17 -UNDEBUG -I"$CONDA_PREFIX/include" \
+            tests/opencl_devices.cpp pocketvina/main/opencl_devices.cpp -o "$RUNNER_TEMP/test-devices"
+          "$RUNNER_TEMP/test-devices"
+          "${CXX:-g++}" -std=c++17 -UNDEBUG -I"$CONDA_PREFIX/include" -Ipocketvina/OpenCL/inc \
+            tests/amd_opencl.cpp -o "$RUNNER_TEMP/test-amd"
+          "$RUNNER_TEMP/test-amd"
+          "${CXX:-g++}" -std=c++17 -O2 -UNDEBUG -I"$CONDA_PREFIX/include" -Ipocketvina/OpenCL/inc \
+            tests/opencl_lanes.cpp -o "$RUNNER_TEMP/test-lanes"
+          timeout 30s "$RUNNER_TEMP/test-lanes"
+          "${CXX:-g++}" -std=c++17 -O2 -UNDEBUG -Ipocketvina/OpenCL/inc \
+            tests/opencl_mutation.cpp -o "$RUNNER_TEMP/test-mutation"
+          timeout 30s "$RUNNER_TEMP/test-mutation"
+          "${CXX:-g++}" -std=c++17 -UNDEBUG tests/amd_memory.cpp pocketvina/lib/amd_memory.cpp \
+            -lstdc++fs -o "$RUNNER_TEMP/test-amd-memory"
+          "$RUNNER_TEMP/test-amd-memory"
       - name: Build
         # `clean` first: the binary must be the one built here, not the prebuilt pocketvina/PocketVina-GPU from git
         run: |
@@ -68,8 +211,20 @@ jobs:
             echo "::error::the engine has unresolved shared libraries"
             exit 1
           fi
+          readelf -d ./pocketvina/PocketVina-GPU > "$RUNNER_TEMP/engine-dynamic.txt"
+          if grep -F 'libboost_thread.' "$RUNNER_TEMP/engine-dynamic.txt"; then
+            echo "::error::The engine still links Boost.Thread"
+            exit 1
+          fi
           ./pocketvina/PocketVina-GPU --version
           ./pocketvina/PocketVina-GPU --help
+          mkdir "$RUNNER_TEMP/no-icds"
+          OCL_ICD_VENDORS="$RUNNER_TEMP/no-icds" ./pocketvina/PocketVina-GPU --list-devices \
+            | python3 -c 'import json, sys; assert json.load(sys.stdin) == {"schema_version": 1, "devices": []}'
+          if OCL_ICD_VENDORS="$RUNNER_TEMP/no-icds" ./pocketvina/PocketVina-GPU --check-opencl amd 2>"$RUNNER_TEMP/amd-error.log"; then
+            exit 1
+          fi
+          grep -F "No matching AMD GPU" "$RUNNER_TEMP/amd-error.log"
       - name: make install
         run: |
           make -C pocketvina install PREFIX="$RUNNER_TEMP/engine"

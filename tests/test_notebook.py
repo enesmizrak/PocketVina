@@ -122,6 +122,15 @@ def test_notebook_uses_the_simple_api(notebook):
 
 # --- the setup script ----------------------------------------------------------------------------------------------
 
+def test_colab_boost_build_inputs(tmp_path, monkeypatch):
+    setup = _setup_module()
+    commands = []
+    monkeypatch.setattr(setup, "sh", lambda cmd, **kwargs: commands.append(cmd))
+    monkeypatch.setattr(setup, "engine_runs", lambda path: True)
+    setup.build_engine(tmp_path)
+    assert commands == ["make boost && make clean && make OPENCL_ROOT=/usr"]
+
+
 def test_colab_clone_follows_repo_ref(tmp_path, monkeypatch):
     """The clone step (Colab only): a ref older than the notebook stops with a clear message, and setting another
     REPO_REF afterwards checks it out in the existing clone."""
@@ -162,13 +171,13 @@ def test_colab_clone_follows_repo_ref(tmp_path, monkeypatch):
     assert (clone / ".git").is_dir() and not (clone / "pocketvina" / "selection.py").exists()
     setup.clone_repo(src.as_uri(), "dev", clone, log=log)
     assert (clone / "pocketvina" / "selection.py").is_file()
-    (clone / "pocketvina" / "boost_1_77_0").mkdir()  # not in git: kept
+    (clone / "pocketvina" / "boost_1_93_0").mkdir()  # not in git: kept
     setup.clone_repo(src.as_uri(), "dev", clone, log=log)  # already there
     # pocketvina imported before the ref changed: the new checkout needs a fresh session
     setup.sys.modules["pocketvina"] = object()
     with pytest.raises(RuntimeError, match="Restart session"):
         setup.clone_repo(src.as_uri(), "main", clone, log=log)
-    assert not (clone / "pocketvina" / "selection.py").exists() and (clone / "pocketvina" / "boost_1_77_0").is_dir()
+    assert not (clone / "pocketvina" / "selection.py").exists() and (clone / "pocketvina" / "boost_1_93_0").is_dir()
 
 
 def test_colab_apt_install_survives_a_failing_update(tmp_path, monkeypatch):

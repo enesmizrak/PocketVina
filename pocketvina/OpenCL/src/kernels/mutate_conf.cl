@@ -57,7 +57,7 @@ void output_type_cl_increment(output_type_cl* x, const change_cl* c, float facto
 	float angle = norm3(rotation);
 	if (angle > epsilon_fl) {
 		float axis[3] = { rotation[0] / angle, rotation[1] / angle ,rotation[2] / angle };
-		if (norm3(axis) - 1 >= 0.001)printf("\nmutate: angle_to_quaternion() ERROR!"); // Replace assert(eq(axis.norm(), 1));
+		if (norm3(axis) - 1 >= 0.001)PV_PRINTF("\nmutate: angle_to_quaternion() ERROR!"); // Replace assert(eq(axis.norm(), 1));
 		normalize_angle(&angle);
 		float c = cos(angle / 2);
 		float s = sin(angle / 2);
@@ -124,9 +124,9 @@ float gyration_radius(				int				m_lig_begin,
 
 void mutate_conf_cl(const					int				step,
 											output_type_cl*	c,
-							__constant		int*			random_int_map,
-							__constant		float			random_inside_sphere_map[][3],
-							__constant		float*			random_fl_pi_map,
+							__global const		int*			random_int_map,
+							__global const		float			random_inside_sphere_map[][3],
+							__global const		float*			random_fl_pi_map,
 					const					int				m_lig_begin,
 					const					int				m_lig_end,
 					const					atom_cl*		atoms,

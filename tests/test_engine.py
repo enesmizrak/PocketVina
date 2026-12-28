@@ -639,7 +639,8 @@ def _package_files():
     """{relative path: (size, mtime_ns)} of the package's non-Python files (other modules may add .py files)."""
     files = {}
     for dirpath, dirnames, filenames in os.walk(engine.PACKAGE_DIR):
-        dirnames[:] = [d for d in dirnames if d not in ("boost_1_77_0", "p2rank_2.5", "__pycache__")]
+        dirnames[:] = [d for d in dirnames if d not in ("p2rank_2.5", "__pycache__")
+                            and not d.startswith(("boost_1_", ".boost-build-"))]
         for name in filenames:
             if not name.endswith((".py", ".pyc")):
                 st = os.stat(os.path.join(dirpath, name))
@@ -650,6 +651,40 @@ def _package_files():
 def _digest(path):
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+@pytest.mark.gpu
+def test_real_engine_context_reuse(tmp_path, job):
+    """Reuse the context across different grids. A failed config must stop later jobs."""
+    cache = tmp_path / "cache"
+    configs = []
+    baseline = []
+    for i, size in enumerate([(20, 20, 20), (48, 20, 20)]):
+        output = tmp_path / f"output{i}"
+        cfg = write_config(tmp_path / f"job{i}.txt", **dict(job, size=size), out_dir=output,
+                           seed=42, opencl_binary_path=cache)
+        result = run_engine(cfg, cwd=tmp_path / f"work{i}", log_path=tmp_path / f"run{i}.log", timeout=900)
+        assert result.ok, result.log_tail
+        files = {f.name: _digest(f) for f in output.iterdir()}
+        assert len(files) == 4
+        baseline.append(files)
+        configs.append(str(cfg))
+        shutil.rmtree(output)
+
+    def batch(*paths):
+        return subprocess.run([engine.engine_path(), "--batch-config", *paths], cwd=tmp_path,
+                              env=engine.engine_env(), capture_output=True, timeout=1800)
+
+    result = batch(*configs)
+    assert result.returncode == 0, result.stderr
+    for i, expected in enumerate(baseline):
+        output = tmp_path / f"output{i}"
+        assert {f.name: _digest(f) for f in output.iterdir()} == expected
+        shutil.rmtree(output)
+    result = batch(configs[0], str(tmp_path / "missing.txt"), configs[1])
+    assert result.returncode != 0 and b"missing.txt" in result.stderr
+    assert {f.name: _digest(f) for f in (tmp_path / "output0").iterdir()} == baseline[0]
+    assert not (tmp_path / "output1").exists()
 
 
 @pytest.mark.gpu

@@ -22,8 +22,61 @@
 
 #include "non_cache.h"
 #include "curl.h"
+#include <cmath>
+#include <stdexcept>
 
-non_cache::non_cache(const model& m, const grid_dims& gd_, const precalculate* p_, fl slope_) : sgrid(m, szv_grid_dims(gd_), p_->cutoff_sqr()), gd(gd_), p(p_), slope(slope_) {}
+non_cache::non_cache(const model& m, const grid_dims& gd_, const precalculate* p_, fl slope_)
+    : slope(slope_), sgrid(std::make_shared<const szv_grid>(m, szv_grid_dims(gd_), p_->cutoff_sqr())),
+      gd(gd_), p(p_) {}
+
+namespace {
+bool same_receptor(const model& a, const model& b) {
+    if (a.atom_typing_used() != b.atom_typing_used() || a.grid_atoms.size() != b.grid_atoms.size())
+        return false;
+    for (sz i = 0; i < a.grid_atoms.size(); ++i) {
+        const auto& x = a.grid_atoms[i];
+        const auto& y = b.grid_atoms[i];
+        if (x.el != y.el || x.ad != y.ad || x.xs != y.xs || x.sy != y.sy || x.charge != y.charge)
+            return false;
+        for (sz axis = 0; axis < 3; ++axis)
+            if (x.coords[axis] != y.coords[axis]) return false;
+    }
+    return true;
+}
+}
+
+std::vector<non_cache> non_cache::for_batch(const std::vector<model>& models, const grid_dims& gd,
+                                             const precalculate& prec, fl slope) {
+    if (models.empty()) return {};
+    for (const auto& dim : gd)
+        if (!dim.n || !std::isfinite(dim.span()) || dim.span() <= 0)
+            throw std::invalid_argument("Invalid receptor grid dimensions");
+    if (!std::isfinite(prec.cutoff_sqr()) || prec.cutoff_sqr() <= 0)
+        throw std::invalid_argument("Invalid receptor grid cutoff");
+    for (const auto& atom : models.front().grid_atoms) {
+        if (!std::isfinite(atom.charge))
+            throw std::invalid_argument("Non-finite receptor charge");
+        for (fl value : atom.coords.data)
+            if (!std::isfinite(value))
+                throw std::invalid_argument("Non-finite receptor coordinate");
+    }
+
+    // OpenCL uses the first model's ordered receptor for the whole batch.
+    bool rigid = true;
+    for (const auto& m : models) {
+        if (&m != &models.front() && !same_receptor(models.front(), m))
+            throw std::invalid_argument("OpenCL requires the same ordered receptor atoms for every input");
+        if (m.num_flex()) rigid = false;
+    }
+    std::vector<non_cache> caches;
+    caches.reserve(models.size());
+    for (const auto& m : models) {
+        // Only the immutable spatial index is shared. Each refinement owns its slope.
+        if (rigid && !caches.empty()) caches.push_back(caches.front());
+        else caches.emplace_back(m, gd, &prec, slope);
+    }
+    return caches;
+}
 
 fl non_cache::eval      (const model& m, fl v) const { // clean up
 	fl e = 0;
@@ -47,7 +100,7 @@ fl non_cache::eval      (const model& m, fl v) const { // clean up
 		}
 		out_of_bounds_penalty *= slope;
 
-		const szv& possibilities = sgrid.possibilities(adjusted_a_coords);
+		const szv& possibilities = sgrid->possibilities(adjusted_a_coords);
 
 		VINA_FOR_IN(possibilities_j, possibilities) {
 			const sz j = possibilities[possibilities_j];
@@ -104,7 +157,7 @@ fl non_cache::eval_deriv(      model& m, fl v) const { // clean up
 		out_of_bounds_penalty *= slope;
 		out_of_bounds_deriv *= slope;
 
-		const szv& possibilities = sgrid.possibilities(adjusted_a_coords);
+		const szv& possibilities = sgrid->possibilities(adjusted_a_coords);
 
 		VINA_FOR_IN(possibilities_j, possibilities) {
 			const sz j = possibilities[possibilities_j];

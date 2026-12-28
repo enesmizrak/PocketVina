@@ -246,7 +246,7 @@ struct axis_frame : public atom_frame {
 	void set_derivative(const vecp& force_torque, fl& c) const {
 		c = force_torque.second * axis;
 	}
-	vec get_axis() { return axis; } // ·µ»Øaxis
+	const vec& get_axis() const { return axis; }
 
 protected:
 	vec axis;

@@ -2,14 +2,58 @@
 
 ## Not released yet
 
+### Added
+
+- The native engine accepts [`--profile`](installation.md#profile-a-native-run)
+  to measure host phases and OpenCL commands. A standalone script summarizes the timing log.
+
+- The engine accepts `--list-devices` to report visible OpenCL
+  GPUs as JSON, including AMD devices on Mesa Rusticl. It also accepts
+  `--check-opencl amd` for a compile check and `--opencl-device amd` for
+  experimental native runs.
+
 ### Changed
 
 - The four benchmark runners share one RDKit RMSD implementation. The topology
   utility no longer requires NetworkX.
 
+- The engine now sizes grid storage and atom relations to each job. One build
+  handles both box sizes. Rebuild the engine together with its kernel sources.
+- The alternative GPU BFGS path has been removed. The legacy `rilc_bfgs=1`
+  setting is accepted. Other values now fail with a diagnostic.
+- Native NVIDIA runs can reuse a context with [`--batch-config`](installation.md#reuse-a-native-opencl-context).
+  The engine assembles OpenCL programs in memory and rejects incompatible cached binaries.
+- Unsupported inputs now have a diagnostic. Unhandled native errors and failed
+  output writes return a failure status.
+
+- The engine reads the receptor once per batch. For rigid receptors,
+  it reuses one read-only spatial index across the batch and OpenCL setup.
+  Invalid inputs are still reported individually and skipped in file name order.
+
 - Atlas runs limit the number of completed engine calls waiting in memory
   while results are recorded. Cancelling a run also releases workers waiting
   for space in the results queue.
+
+- The engine initializes the two result buffers on the GPU
+  instead of uploading them from the host. Both NVIDIA and AMD runs now
+  stop before converting missing or non-finite output values.
+
+- The engine build no longer compiles unused CPU search code or links
+  Boost.Thread. OpenCL execution and CPU refinement remain available.
+
+- The engine releases host and OpenCL buffers on exceptions and
+  waits for pending transfers before freeing their memory. Driver failures
+  propagate to the caller. Kernel cache diagnostics now identify the rejected
+  file and distinguish read errors from driver and compiler failures.
+
+- The engine animates progress only on terminals. Finishing a
+  run wakes the progress thread immediately. Exceptions stop it before
+  unwinding, and NVIDIA runs report host allocation failures instead of
+  silently skipping the affected input.
+
+- Experimental AMD runs check host and cgroup memory, account for simultaneous
+  OpenCL buffers and adapt the size of search commands. Processes sharing a
+  user cache cannot run two AMD engines at once.
 
 - SDF and PDBQT exports share ligand metadata across proteins and process
   protein tables in batches. Single-pose views filter scores and docked
@@ -28,13 +72,34 @@
 
 ### Fixed
 
+- GPU RILC now subtracts the first projection in the memory-one inverse BFGS
+  update. A fixed seed can yield different coordinates, energies and rankings
+  from earlier versions. Keep the engine and kernel versions with each result
+  and rerun comparisons with the same version on both sides.
+
+- Source builds now cover the full [OpenCL grid](installation.md#opencl-grid-limits)
+  on every axis. Earlier large builds could leave points beyond 128 uncomputed.
+  The current limit is 200 points per axis.
+
 - PoseBusters readers now agree on repeated pose checks. Identical records count
   once. Conflicting records and rows stored under the wrong protein raise an
   error before reading, reusing or replacing results.
 
+- The OpenCL engine keeps movable heavy atoms at `(0, 0, 0)`.
+  Previously it could drop these atoms or report inconsistent coordinate
+  counts across poses. Rebuild the engine to get this fix.
+
 - PDB and PDBQT receptor inputs with multiple or ambiguous models are rejected before prediction,
   conversion or result reuse. A single numbered model is accepted. Its markers are removed from
   the engine input while the original structure is preserved.
+
+- The OpenCL engine can now select rotation for rigid ligands
+  and the last torsion for flexible ligands. Results can change even with
+  the same random seed. Rebuild the engine to get this fix.
+
+- NVIDIA runs now process every requested lane once, including counts above
+  16,384. Lanes sharing a work-item start with independent state. If you set
+  `POCKETVINA_KERNEL_CACHE`, point it at a fresh directory after updating.
 
 - PoseBusters limits repeated failures to load the same protein. Workers that
   loaded it can finish the remaining poses. Per-pose retries stay independent

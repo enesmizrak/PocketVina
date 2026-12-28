@@ -22,25 +22,6 @@
 #define GRIDS_SIZE 17
 #define MAX_NUM_OF_PROTEIN_ATOMS 50000
 
-#ifdef LARGE_BOX
-	// docking box size <= 70x70x70
-	#define MAX_NUM_OF_GRID_MI 200
-	#define MAX_NUM_OF_GRID_MJ 200
-	#define MAX_NUM_OF_GRID_MK 200
-	#define MAX_NUM_OF_ATOM_RELATION_COUNT 20000
-#endif
-
-#ifdef SMALL_BOX
-	// docking box size <= 30x30x30
-	#define MAX_NUM_OF_GRID_MI 128
-	#define MAX_NUM_OF_GRID_MJ 128
-	#define MAX_NUM_OF_GRID_MK 128
-	#define MAX_NUM_OF_ATOM_RELATION_COUNT 1024
-#endif
-
-//#define GRID_MI 65//55
-//#define GRID_MJ 71//55
-//#define GRID_MK 61//81
 #define MAX_P_DATA_M_DATA_SIZE 256
 //#define MAX_NUM_OF_GRID_ATOMS 130
 #define FAST_SIZE 2051
@@ -54,7 +35,6 @@
 #define XS_TYPE_SIZE 17
 #define SY_TYPE_SIZE 18
 
-#define SIZE_OF_LIST (10*(6 +  MAX_NUM_OF_LIG_TORSION ))//10*N 2022.02.24 lig_torsion=N_rot
 
 typedef struct {
 	float data[GRIDS_SIZE];
@@ -154,7 +134,7 @@ typedef struct {
 	float m_factor[3];
 	float m_dim_fl_minus_1[3];
 	float m_factor_inv[3];
-	float m_data [(MAX_NUM_OF_GRID_MI) * (MAX_NUM_OF_GRID_MJ) * (MAX_NUM_OF_GRID_MK) * 8];
+	unsigned int offset; // First float in the device payload
 } grid_cl;
 
 typedef struct {
@@ -182,10 +162,6 @@ typedef struct {
 	float range[3];
 } gb_cl;
 
-typedef struct {
-	int relation[MAX_NUM_OF_ATOM_RELATION_COUNT][MAX_NUM_OF_ATOM_RELATION_COUNT];
-	int relation_size[MAX_NUM_OF_ATOM_RELATION_COUNT];
-} ar_cl;
 
 typedef struct {
 	int needed_size;
@@ -225,20 +201,3 @@ typedef struct {
 	output_type_cl container[MAX_CONTAINER_SIZE_EVERY_WI];
 	int current_size;
 }out_container;
-
-typedef struct {
-	output_type_cl  x_cl;
-	float energy;
-	change_cl d_cl;
-	long d_zero; //long?? cpu��gpu 16�Ƿ���ͬ 2022.02.24
-	long d_positive;//��С���� 2022.02.24
-}ele_cl;
-
-typedef struct {
-	ele_cl *list_cl[SIZE_OF_LIST];//���Ǵ������� ȥ* 2022.02.24
-	int n_variable;
-	int p;
-	float tempf;
-	bool full;
-	int index;
-}visited_cl;

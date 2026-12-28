@@ -1,4 +1,7 @@
 #include "kernel2.h"
 
-// Macros below are only in device
-
+#ifdef PV_AMD
+#define PV_PRINTF(...) ((void)0)
+#else
+#define PV_PRINTF printf
+#endif

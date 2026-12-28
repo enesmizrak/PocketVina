@@ -23,7 +23,6 @@ grid.cpp
 grid.h
 grid_dim.h
 igrid.h
-incrementable.h
 int_pow.h
 LIST.TXT
 macros.h
@@ -32,7 +31,6 @@ manifold.h
 matrix.h
 model.cpp
 model.h
-monte_carlo.cpp
 monte_carlo.h
 mutate.cpp
 mutate.h
@@ -42,11 +40,7 @@ naive_non_cache.cpp
 naive_non_cache.h
 non_cache.cpp
 non_cache.h
-parallel.h
-parallel_mc.cpp
 parallel_mc.h
-parallel_progress.cpp
-parallel_progress.h
 parse_error.h
 parse_pdbqt.cpp
 parse_pdbqt.h
