@@ -2,6 +2,7 @@
 
     src = Source("https://bimsbstatic.mdc-berlin.de/akalin/asarigun/pocketvina_atlas/data/v1.1/")  # or a folder
     src.json("proteins/P00519.json")                        # parsed JSON (the release has proteins/P00519.json.gz)
+    src.parquet("tables/proteins.parquet", columns=["uniprot"])  # projected Arrow table
     src.range("poses/P00519.poses", 0, 128)                 # bytes of a file (over HTTP: a Range request)
     src.file("structures/AF-P00519-F1-model_v6.pdb.gz")     # a local path (over HTTP: downloaded into the cache)
     src.copy("poses/P00519.poses", "my_atlas/poses/P00519.poses", size=..., sha256=...)  # a checked copy, streamed
@@ -33,6 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import deque
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -161,10 +163,59 @@ class Source:
             rel += ".gz"
         if rel == "meta.json":
             return self.meta
-        data = self._read_local(rel) if self.path is not None else self._read_cached(rel)
-        if data[:2] == b"\x1f\x8b":
-            data = gzip.decompress(data)
-        return json.loads(data)
+
+        def read(filename):
+            with open(filename, "rb") as f:
+                data = f.read()
+            if data.startswith(b"\x1f\x8b"):
+                data = gzip.decompress(data)
+            return json.loads(data)
+
+        errors = (json.JSONDecodeError, UnicodeDecodeError, gzip.BadGzipFile, EOFError, zlib.error)
+        return self._read_structured(rel, read, lambda exc: isinstance(exc, errors))
+
+    def parquet(self, path: str, columns=None):
+        """Read a Parquet table, validating the requested columns before caching a download."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        def read(filename):
+            return pq.read_table(filename, columns=columns, partitioning=None, page_checksum_verification=True)
+
+        def damaged(exc):
+            if isinstance(exc, pa.ArrowInvalid):
+                # A projection can request a column absent from a healthy file.
+                return not str(exc).startswith("No match for FieldRef.")
+            # Arrow also reports corrupt page headers and checksum failures as
+            # plain OSError. Keep filesystem errors and unsupported codecs visible.
+            return (type(exc) is OSError and exc.errno is None
+                    and any(msg in str(exc) for msg in ("Deserializing page header failed",
+                                                        "Couldn't deserialize thrift", "CRC checksum")))
+
+        return self._read_structured(_rel(path), read, damaged)
+
+    def _read_structured(self, rel: str, read: Callable, damaged: Callable):
+        """Decode a cached file or one fresh download. Only parse failures trigger repair."""
+        if self.path is not None:
+            return read(self._local(rel))
+        target, reuse = self._cache_path(rel)
+        if reuse and os.path.isfile(target):
+            try:
+                return read(target)
+            except (ValueError, OSError, EOFError, zlib.error) as e:
+                if not damaged(e):
+                    raise
+                logger.info("Cannot decode cached %s, fetching a fresh copy", rel)
+
+        def validate(filename):
+            try:
+                return read(filename)
+            except (ValueError, OSError, EOFError, zlib.error) as e:
+                if not damaged(e):
+                    raise
+                raise ValueError(f"{self.location}: {rel} has invalid structured data") from e
+
+        return self._copy(rel, target, validate=validate)
 
     def file(self, path: str, size: Optional[int] = None, sha256: Optional[str] = None) -> str:
         """A whole file of the release as a local path, e.g. "structures/AF-P00519-F1-model_v6.pdb.gz": the file
@@ -184,14 +235,14 @@ class Source:
         self.copy(rel, target, size=size, sha256=sha256)
         return target
 
-    def _fetch_again(self, path: str, conditional: bool = True) -> None:
+    def _fetch_again(self, path: str, conditional: bool = True) -> Optional[dict]:
         """Over HTTP: a listing of files (a JSON object) fetched again into the cache, even of a final release, as the
-        site may make it again after the cache got it (sas/ and chembl_any/MANIFEST.json: ``Atlas._check_listing``,
+        site may make it again after the cache got it (sas/ and chembl_any/MANIFEST.json: ``Atlas._read_listing``,
         ``Atlas._fetch_listing_again``). The request is conditional when the cache has the ETag and Last-Modified the
         server sent with its copy (kept next to it in ``<file>.headers.json`` with the copy's sha256): HTTP 304 (not
         modified) keeps the copy. ``conditional=False``: a plain request, which a wrong HTTP 304 cannot stop. An answer
         that is not a listing (a JSON object with [sha256, bytes] entries; e.g. a Wi-Fi login page, or {"error": ...})
-        never replaces the copy in the cache: ValueError."""
+        never replaces the copy in the cache. Return the new listing, or None for HTTP 304."""
         rel = _rel(path)
         target = self._cache_path(rel)[0]
         saved = f"{target}.headers.json"
@@ -218,16 +269,26 @@ class Source:
         if got is None:  # HTTP 304
             return
         data, headers = got
+        listing = self._parse_listing(rel, data)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        _write_atomic(target, data)  # each file whole: another process may read it now
+        headers = {header: value for header, value in headers.items() if value}
+        _write_atomic(saved, json.dumps(dict(headers, sha256=hashlib.sha256(data).hexdigest())).encode("utf-8"))
+        return listing
+
+    def _parse_listing(self, rel: str, data: bytes) -> dict:
         try:
             listing = json.loads(data)
         except ValueError:
             listing = None
         if not isinstance(listing, dict) or not any(_manifest_entry(entry) for entry in listing.values()):
             raise ValueError(f"{self.location}: {rel} is not a listing of files (JSON)")
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        _write_atomic(target, data)  # each file whole: another process may read it now
-        headers = {header: value for header, value in headers.items() if value}
-        _write_atomic(saved, json.dumps(dict(headers, sha256=hashlib.sha256(data).hexdigest())).encode("utf-8"))
+        return listing
+
+    def _cached_listing(self, rel: str) -> dict:
+        """Read only the checked HTTP copy. Never fetch a listing through the generic JSON path."""
+        with open(self._cache_path(_rel(rel))[0], "rb") as f:
+            return self._parse_listing(rel, f.read())
 
     def copy(self, path: str, target, size: Optional[int] = None, sha256: Optional[str] = None,
              progress: Optional[Callable[[int], None]] = None) -> Tuple[int, str]:
@@ -237,7 +298,10 @@ class Source:
         kept (ValueError). Over HTTP the body must be as long as the server said (Content-Length); a body cut short is
         fetched again. ``progress(n)``: called with the number of bytes written (a negative number when a fetch starts
         again). Returns the size and sha256 (hex) of the copy."""
-        rel = _rel(path)
+        return self._copy(_rel(path), target, size=size, sha256=sha256, progress=progress)
+
+    def _copy(self, rel: str, target, *, size=None, sha256=None, progress=None, validate=None):
+        """Return the decoded value when validating a staged file, otherwise its size and checksum."""
         local = self._local(rel) if self.path is not None else None
         target = os.path.abspath(os.fspath(target))
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -284,13 +348,14 @@ class Source:
             if sha256 is not None and digest != sha256:
                 raise ValueError(f"{self.location}: {rel} is damaged (its sha256 is {digest}, the release's "
                                  f"MANIFEST.json says {sha256}); try again")
+            result = validate(tmp) if validate is not None else (n, digest)
             os.replace(tmp, target)
         except _WriteError as e:
             raise e.error from None
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-        return n, digest
+        return result
 
     def size(self, path: str) -> Optional[int]:
         """The size of a file of the release in bytes (over HTTP: from the answer to a request for its first byte;
@@ -317,10 +382,6 @@ class Source:
 
     def _read_local(self, rel: str) -> bytes:
         with open(self._local(rel), "rb") as f:
-            return f.read()
-
-    def _read_cached(self, rel: str) -> bytes:
-        with open(self.file(rel), "rb") as f:
             return f.read()
 
     def _cache_path(self, rel: str) -> Tuple[str, bool]:

@@ -104,6 +104,320 @@ def test_source_json(source, request, tmp_path, monkeypatch):
     assert src.json("search/index.json")["proteins_columns"][0] == "uniprot"
 
 
+@pytest.mark.parametrize("rel,bad", [
+    ("ligand_ids.json", b"<html>login required</html>"),
+    ("ligand_ids.json", b"\xff"),
+    (f"proteins/{ABL1}.json.gz", gzip.compress(b"{}", mtime=0)[:-4]),
+])
+def test_source_json_cache_validation_repairs(rel, bad, atlas_dir, atlas_server, tmp_path, monkeypatch):
+    """Unchecked invalid cache bytes are repaired once and the valid replacement works offline."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    src = Source(atlas_server.url)
+    cached = Path(src.file(rel))
+    good = (atlas_dir / rel).read_bytes()
+    expected = Source(atlas_dir).json(rel)
+    cached.write_bytes(bad)
+    asked = len(atlas_server.requests)
+    assert src.json(rel) == expected
+    assert cached.read_bytes() == good
+    assert [r for r, _ in atlas_server.requests[asked:]] == [rel]
+
+    def offline(*args, **kwargs):
+        pytest.fail("a valid final-release cache entry must work offline")
+
+    monkeypatch.setattr(src, "_request", offline)
+    assert src.json(rel) == expected
+    assert not [p for p in tmp_path.rglob("*") if ".tmp-" in p.name]
+
+
+def test_source_json_cache_validation_rejects_first_response(atlas_dir, tmp_path, http_server, monkeypatch):
+    """The same Source can recover after rejecting an invalid first response."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "release"))
+    rel = "ligand_ids.json"
+    good = (release / rel).read_bytes()
+    (release / rel).write_bytes(b"<html>login required</html>")
+    server = http_server(release)
+    src = Source(server.url)
+    cached = Path(src._cache_path(rel)[0])
+    for attempt in range(2):
+        with pytest.raises(ValueError):
+            src.json(rel)
+        assert not cached.exists()
+        assert [r for r, _ in server.requests].count(rel) == attempt + 1
+    (release / rel).write_bytes(good)
+    assert src.json(rel) == json.loads(good)
+    assert cached.read_bytes() == good
+    assert [r for r, _ in server.requests].count(rel) == 3
+    assert not [p for p in tmp_path.rglob("*") if ".tmp-" in p.name]
+
+
+@pytest.mark.parametrize("consumer,rels", [
+    ("hgnc", ["tables/proteins.parquet"]),
+    ("drugs", [f"tables/{name}.parquet" for name in
+               ("compound_entries", "compound_entries_annotated", "compounds")]),
+    ("names", ["tables/compounds.parquet"]),
+])
+def test_atlas_parquet_cache_validation(consumer, rels, atlas_dir, atlas_server, tmp_path, monkeypatch):
+    """All three Atlas table consumers repair invalid cached Parquet before retaining decoded data."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    atlas = Atlas(atlas_server.url)
+    cached = {rel: Path(atlas.source.file(rel)) for rel in rels}
+    for path in cached.values():
+        path.write_bytes(b"<html>not parquet</html>")
+    asked = len(atlas_server.requests)
+    if consumer == "hgnc":
+        assert atlas.protein("HGNC:76").uniprot == ABL1
+    elif consumer == "drugs":
+        assert atlas.drug(DRUG).pvl == DRUG
+    else:
+        assert atlas._names() == Atlas(atlas_dir)._names()
+    assert [r for r, _ in atlas_server.requests[asked:] if r in rels] == rels
+    for rel, path in cached.items():
+        assert path.read_bytes() == (atlas_dir / rel).read_bytes()
+    asked = len(atlas_server.requests)
+    if consumer == "hgnc":
+        assert atlas._hgnc_ids()
+    elif consumer == "drugs":
+        assert atlas._drug_index()
+    else:
+        assert atlas._names()
+    assert len(atlas_server.requests) == asked
+
+
+@pytest.mark.parametrize("source", ["local", "remote"])
+def test_source_parquet_cache_validation_projection(source, request, atlas_dir, tmp_path, monkeypatch):
+    """Both sources return materialized tables with the requested columns in the requested order."""
+    import pyarrow.parquet as pq
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    src = request.getfixturevalue(source)
+    rel = "tables/proteins.parquet"
+    columns = ["hgnc", "uniprot"]
+    table = src.parquet(rel, columns=columns)
+    assert table.column_names == columns
+    assert table.equals(pq.read_table(atlas_dir / rel, columns=columns))
+    assert src.parquet(rel).equals(pq.read_table(atlas_dir / rel))
+
+
+@pytest.mark.parametrize("reader,rel", [("json", "ligand_ids.json"), ("parquet", "tables/proteins.parquet")])
+def test_source_cache_validation_bounds(reader, rel, atlas_dir, tmp_path, http_server, monkeypatch):
+    """Persistent invalid answers preserve old bytes, with one candidate per call and separate transport retries."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(atlas_source, "RETRY_DELAYS", (0, 0, 0))
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "release"))
+    server = http_server(release)
+    src = Source(server.url)
+    cached = Path(src.file(rel))
+    old = b"invalid old cache"
+    cached.write_bytes(old)
+    (release / rel).write_bytes(b"<html>login required</html>")
+    asked = len(server.requests)
+    server.fail = 1
+    read = getattr(src, reader)
+    for attempt in range(2):
+        with pytest.raises(ValueError, match=rel) as error:
+            read(rel)
+        assert error.value.__cause__ is not None
+        assert cached.read_bytes() == old
+        assert [r for r, _ in server.requests[asked:]] == [rel] * (attempt + 2)
+        assert not [p for p in tmp_path.rglob("*") if ".tmp-" in p.name]
+    good = (atlas_dir / rel).read_bytes()
+    (release / rel).write_bytes(good)
+    value = read(rel)
+    expected = getattr(Source(atlas_dir), reader)(rel)
+    assert value.equals(expected) if reader == "parquet" else value == expected
+    assert cached.read_bytes() == good
+    assert [r for r, _ in server.requests[asked:]] == [rel] * 4
+
+    def offline(*args, **kwargs):
+        pytest.fail("valid final-release data must be reusable offline")
+
+    monkeypatch.setattr(src, "_request", offline)
+    value = read(rel)
+    assert value.equals(expected) if reader == "parquet" else value == expected
+
+
+@pytest.mark.parametrize("reader,rel", [("json", "ligand_ids.json"), ("parquet", "tables/proteins.parquet")])
+def test_source_cache_validation_nonfinal_keeps_good_bytes(reader, rel, atlas_dir, tmp_path, http_server,
+                                                         monkeypatch):
+    """Draft releases fetch each time and preserve good bytes after a validation failure."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "release"))
+    server = http_server(release)
+    src = Source(server.url)
+    src.meta["release"]["status"] = "draft"
+    read = getattr(src, reader)
+    expected = read(rel)
+    cached = Path(src._cache_path(rel)[0])
+    good = cached.read_bytes()
+    (release / rel).write_bytes(b"<html>login required</html>")
+    asked = len(server.requests)
+    with pytest.raises(ValueError, match=rel):
+        read(rel)
+    assert cached.read_bytes() == good
+    assert [r for r, _ in server.requests[asked:]] == [rel]
+    (release / rel).write_bytes(good)
+    value = read(rel)
+    assert value.equals(expected) if reader == "parquet" else value == expected
+    assert [r for r, _ in server.requests[asked:]] == [rel, rel]
+    assert not [p for p in tmp_path.rglob("*") if ".tmp-" in p.name]
+
+
+@pytest.mark.parametrize("reader,rel", [("json", "ligand_ids.json"), ("parquet", "tables/proteins.parquet")])
+def test_source_cache_validation_local_is_never_repaired(reader, rel, atlas_dir, tmp_path, monkeypatch):
+    """Invalid or missing local files propagate errors without fetching, caching or modifying user data."""
+    import pyarrow as pa
+
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "release"))
+    src = Source(release)
+
+    def no_fetch(*args, **kwargs):
+        pytest.fail("a local source must never download or copy a replacement")
+
+    monkeypatch.setattr(src, "copy", no_fetch)
+    monkeypatch.setattr(src, "_request", no_fetch)
+    bad = b"<html>not structured data</html>"
+    (release / rel).write_bytes(bad)
+    read = getattr(src, reader)
+    with pytest.raises(pa.ArrowInvalid if reader == "parquet" else json.JSONDecodeError):
+        read(rel)
+    assert (release / rel).read_bytes() == bad
+    (release / rel).unlink()
+    with pytest.raises(FileNotFoundError, match=rel):
+        read(rel)
+    assert not (release / rel).exists()
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), NotImplementedError("unsupported feature")])
+def test_source_cache_validation_environment_errors_do_not_fetch(error, atlas_server, tmp_path, monkeypatch):
+    """Reader failures outside the explicit format-error set do not trigger repair or remove cached data."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    src = Source(atlas_server.url)
+    rel = "ligand_ids.json"
+    cached = Path(src.file(rel))
+    good = cached.read_bytes()
+    asked = len(atlas_server.requests)
+
+    def read(filename):
+        assert filename == str(cached)
+        raise error
+
+    with pytest.raises(type(error)) as raised:
+        src._read_structured(rel, read, lambda exc: isinstance(exc, json.JSONDecodeError))
+    assert raised.value is error
+    assert cached.read_bytes() == good and len(atlas_server.requests) == asked
+
+
+@pytest.mark.parametrize("reader,rel", [("json", "ligand_ids.json"), ("parquet", "tables/proteins.parquet")])
+def test_source_cache_validation_redirect_rejects_invalid_data(reader, rel, atlas_dir, tmp_path, http_server,
+                                                              monkeypatch):
+    """A real redirect to invalid HTTP-200 content cannot publish a structured cache entry."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "release"))
+    (release / rel).write_bytes(b"<html>login required</html>")
+    server = http_server(release)
+    src = Source(server.url)
+    cached = Path(src._cache_path(rel)[0])
+    src._base = server.url + "moved/"
+    asked = len(server.requests)
+    with pytest.raises(ValueError, match=rel):
+        getattr(src, reader)(rel)
+    assert [r for r, _ in server.requests[asked:]] == ["moved/" + rel, rel]
+    assert not cached.exists()
+    assert not [p for p in tmp_path.rglob("*") if ".tmp-" in p.name]
+
+
+def test_source_json_cache_validation_accepts_any_valid_json(atlas_dir, tmp_path, http_server, monkeypatch):
+    """Atlas consumers validate the schema of ordinary JSON files."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "release"))
+    rel = "ligand_ids.json"
+    (release / rel).write_bytes(b"[1, null, true]")
+    src = Source(http_server(release).url)
+    assert src.json(rel) == [1, None, True]
+    assert Path(src._cache_path(rel)[0]).read_bytes() == b"[1, null, true]"
+
+
+def test_source_json_cache_validation_transport_failure_keeps_old_bytes(atlas_server, tmp_path, monkeypatch):
+    """A network failure while repairing invalid cache data is not hidden or treated as another parse error."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    src = Source(atlas_server.url)
+    rel = "ligand_ids.json"
+    cached = Path(src.file(rel))
+    bad = b"<html>old invalid bytes</html>"
+    cached.write_bytes(bad)
+    attempts = []
+    error = ConnectionError("synthetic offline connection")
+
+    def offline(*args, **kwargs):
+        attempts.append(args[0])
+        raise error
+
+    monkeypatch.setattr(src, "_request", offline)
+    with pytest.raises(ConnectionError) as raised:
+        src.json(rel)
+    assert raised.value is error and attempts == [rel]
+    assert cached.read_bytes() == bad
+    assert not [p for p in tmp_path.rglob("*") if ".tmp-" in p.name]
+
+
+def test_parquet_cache_validation_data_page(atlas_dir, atlas_server, tmp_path, monkeypatch):
+    """Corrupt a data page while keeping the magic bytes and footer intact."""
+    import pyarrow.parquet as pq
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    src = Source(atlas_server.url)
+    rel = "tables/proteins.parquet"
+    cached = Path(src.file(rel))
+    raw = cached.read_bytes()
+    col = pq.read_metadata(cached).row_group(0).column(0)
+    offset = col.dictionary_page_offset or col.data_page_offset
+    cached.write_bytes(raw[:offset] + b"\xff" * 16 + raw[offset + 16:])
+    with pytest.raises((OSError, ValueError)):
+        pq.read_table(cached)
+    asked = len(atlas_server.requests)
+    assert src.parquet(rel).equals(pq.read_table(atlas_dir / rel))
+    assert cached.read_bytes() == raw
+    assert atlas_server.requests[asked:] == [(rel, None)]
+
+
+def test_parquet_cache_validation_checksum(atlas_server, tmp_path, monkeypatch):
+    """A flipped data bit can leave Parquet readable unless page checksums are verified."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    src = Source(atlas_server.url)
+    rel = "tables/proteins.parquet"
+    cached = Path(src.file(rel))
+    good = cached.read_bytes()
+    pq.write_table(pa.table({"value": range(1000)}), cached, compression=None, use_dictionary=False,
+                   write_page_checksum=True)
+    col = pq.read_metadata(cached).row_group(0).column(0)
+    raw = bytearray(cached.read_bytes())
+    raw[col.data_page_offset + col.total_compressed_size - 1] ^= 1
+    cached.write_bytes(raw)
+    assert pq.read_table(cached).num_rows == 1000
+    asked = len(atlas_server.requests)
+    src.parquet(rel)
+    assert cached.read_bytes() == good
+    assert atlas_server.requests[asked:] == [(rel, None)]
+
+
+def test_parquet_bad_projection_preserves_cache(atlas_server, tmp_path, monkeypatch):
+    import pyarrow as pa
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    src = Source(atlas_server.url)
+    rel = "tables/proteins.parquet"
+    cached = Path(src.file(rel))
+    good = cached.read_bytes()
+    asked = len(atlas_server.requests)
+    with pytest.raises(pa.ArrowInvalid):
+        src.parquet(rel, columns=["missing_column"])
+    assert cached.read_bytes() == good and len(atlas_server.requests) == asked
+
 @pytest.mark.parametrize("source", ["local", "remote"])
 def test_source_range(source, request, atlas_dir, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
@@ -1771,7 +2085,7 @@ def test_listings_fetched_again_keep_the_cache_on_a_bad_answer(atlas_dir, tmp_pa
         atlas = Atlas(server.url)
         assert atlas._sas(EGFR) is None and atlas._chembl(EGFR) == (None, old[1][1])
         assert caplog.text.count("is not a listing of files (JSON)") == 2
-        assert atlas._fetched_again == {"sas/MANIFEST.json", "chembl_any/MANIFEST.json"}
+        assert not atlas._fetched_again
         caplog.clear()
         assert (atlas._sas(ABL1), atlas._chembl(ABL1)) == old
         later = Atlas(server.url)
@@ -1779,6 +2093,16 @@ def test_listings_fetched_again_keep_the_cache_on_a_bad_answer(atlas_dir, tmp_pa
     assert not caplog.text
     for rel in ("sas/MANIFEST.json", "chembl_any/MANIFEST.json"):
         assert next((tmp_path / "cache").rglob(rel)).read_bytes() == (atlas_dir / rel).read_bytes()
+    # Both cached listings must remain eligible after a malformed response.
+    for rel in (*LISTINGS, f"sas/{EGFR}.json.gz", f"chembl_any/proteins/{EGFR}.json.gz"):
+        (release / rel).write_bytes((atlas_dir / rel).read_bytes())
+    points, records = _make_sas_again(release), _make_chembl_again(release)
+    asked = len(server.requests)
+    for _ in range(2):
+        assert atlas._sas(EGFR) == points[EGFR]
+        assert atlas._chembl(EGFR) == (records[f"proteins/{EGFR}.json.gz"], records["strict.json.gz"])
+    assert _listings_asked(server, asked) == sorted(LISTINGS)
+    assert atlas._fetched_again == set(LISTINGS)
     assert not [p for p in (tmp_path / "cache").rglob("*") if ".tmp-" in p.name or ".fetched-" in p.name]
 
 
@@ -1975,6 +2299,113 @@ def test_listing_fetched_again_after_a_wrong_304(atlas_dir, tmp_path, http_serve
     assert server.conditional == [(LISTINGS[0], 304)] and not caplog.text
     assert next((tmp_path / "cache").rglob(LISTINGS[0])).read_bytes() == listing.read_bytes()
 
+
+@pytest.mark.parametrize("folder", ["sas", "chembl_any"])
+def test_listing_refresh_definitive_404_is_completed(folder, atlas_dir, tmp_path, http_server, monkeypatch, caplog):
+    """A missing supplemental listing is definitive for this Atlas, even if the server later restores it."""
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "v1.1"))
+    server = http_server(release)
+    atlas = Atlas(server.url)
+
+    def read(uniprot):
+        return atlas._sas(uniprot) if folder == "sas" else atlas._chembl(uniprot)
+
+    old = read(ABL1)
+    listing = f"{folder}/MANIFEST.json"
+    kept = next(cache.rglob(listing)).read_bytes()
+    (_make_sas_again if folder == "sas" else _make_chembl_again)(release)
+    published = (release / listing).read_bytes()
+    (release / listing).unlink()
+    asked = len(server.requests)
+    with caplog.at_level(logging.WARNING, logger="pocketvina.atlas"):
+        assert read(EGFR) == (None if folder == "sas" else (None, old[1]))
+        assert "damaged" in caplog.text
+        assert atlas._fetched_again == {listing}
+        (release / listing).write_bytes(published)
+        assert read(EGFR) == (None if folder == "sas" else (None, old[1]))
+        assert not atlas._fetch_listing_again(listing)
+        caplog.clear()
+        assert read(ABL1) == old and not caplog.text
+    assert [r for r, _ in server.requests[asked:]].count(listing) == 1
+    assert next(cache.rglob(listing)).read_bytes() == kept
+    assert not [p for p in cache.rglob("*") if ".tmp-" in p.name or ".fetched-" in p.name]
+
+
+@pytest.mark.parametrize("listing", ["sas/MANIFEST.json", "chembl_any/MANIFEST.json"])
+def test_listing_refresh_failure_on_cancellation_keeps_parsed_data(listing, atlas_dir, monkeypatch):
+    """Cancellation propagates while releasing the in-progress marker and retaining parsed listings."""
+    atlas = Atlas(atlas_dir)
+    points, records = atlas._sas_listing(), atlas._chembl_listing()
+    strict = atlas._strict_links()
+    monkeypatch.setattr(atlas.source, "url", "http://unused.invalid/")
+
+    def cancel(rel, conditional=True):
+        assert rel == listing and not atlas._fetch_listing_again(rel)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(atlas.source, "_fetch_again", cancel)
+    with pytest.raises(KeyboardInterrupt):
+        atlas._fetch_listing_again(listing)
+    assert not atlas._fetched_again
+    assert atlas._sas_files is points and atlas._chembl_files is records and atlas._chembl_strict is strict
+
+
+@pytest.mark.parametrize("listing", LISTINGS)
+def test_listing_retry_after_malformed_response(listing, atlas_dir, http_server, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "release"))
+    server = http_server(release)
+    atlas = Atlas(server.url)
+    target = release / listing
+    good = target.read_bytes()
+    target.write_bytes(b'{"error":"unavailable"}')
+    with pytest.raises(ValueError, match="not a listing"):
+        atlas._fetch_listing_again(listing)
+    target.write_bytes(good)
+    assert atlas._fetch_listing_again(listing)
+    assert not atlas._fetch_listing_again(listing)
+    assert _listings_asked(server, 0) == [listing, listing]
+    assert Path(atlas.source._cache_path(listing)[0]).read_bytes() == good
+
+@pytest.mark.parametrize("listing", LISTINGS)
+def test_listing_retry_after_bad_first_check(listing, atlas_dir, http_server, tmp_path, monkeypatch):
+    """A JSON error page without a prior cache must not become an empty listing."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "release"))
+    server = http_server(release)
+    atlas = Atlas(server.url)
+    read = atlas._sas_listing if listing == LISTINGS[0] else atlas._chembl_listing
+    target = release / listing
+    good = target.read_bytes()
+    target.write_bytes(b'{"error":"unavailable"}')
+    with pytest.raises(ValueError, match="not a listing"):
+        read()
+    assert not Path(atlas.source._cache_path(listing)[0]).exists()
+    target.write_bytes(good)
+    assert read() == json.loads(good)
+    assert _listings_asked(server, 0) == [listing, listing]
+
+
+def test_chembl_failed_refresh_is_shared_with_strict_links(atlas_dir, http_server, tmp_path, monkeypatch):
+    """Two files with stale digests should cause one refresh per call, even on failure."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    release = Path(shutil.copytree(atlas_dir, tmp_path / "release"))
+    server = http_server(release)
+    atlas = Atlas(server.url)
+    atlas._chembl_listing()
+    new = _make_chembl_again(release)
+    listing = LISTINGS[1]
+    target = release / listing
+    good = target.read_bytes()
+    target.write_bytes(b"bad response")
+    asked = len(server.requests)
+    assert atlas._chembl(EGFR) == (None, {"pvl": {}, "xo": {}})
+    assert _listings_asked(server, asked) == [listing]
+    target.write_bytes(good)
+    assert atlas._chembl(EGFR) == (new[f"proteins/{EGFR}.json.gz"], new["strict.json.gz"])
+    assert _listings_asked(server, asked) == [listing, listing]
 
 def test_listing_fetched_again_after_no_network(atlas_dir, tmp_path, http_server, monkeypatch, caplog):
     """A listing that could not be fetched again (no network, e.g. during download()) may be fetched again later by the
